@@ -1,0 +1,36 @@
+# config.yaml
+# 日照分析配置文件
+
+# 网格设置
+grid:
+  size: 200  # 200x200网格
+  x_range: [0, 199]  # X方向范围
+  y_range: [0, 199]  # Y方向范围
+  z: 0.9  # 窗台高度
+  
+# 射线设置
+rays:
+  file: "ray_directions/beijing.npy"
+  num_rays: 96
+  
+# 建筑默认尺寸
+building:
+  default_length: 30.0
+  default_width: 15.0
+  default_height: 54.0
+  
+# 计算设置
+computation:
+  device: "cuda"  # 或 "cpu"
+  batch_size: 1000  # 每批处理的采样点数
+  use_early_exit: true  # 是否使用早期退出优化
+  
+# RL接口设置
+rl:
+  max_buildings: 6
+  min_buildings: 1
+  
+# 日照时长设置
+sunlight:
+  max_duration: 480.0  # 最大日照时长（分钟），对应8小时
+  min_required: 120.0  # 最低日照要求（分钟），对应2小时

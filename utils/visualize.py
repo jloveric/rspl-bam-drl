@@ -1,0 +1,1025 @@
+"""
+Visualization Utilities
+
+Functions for visualizing building layouts, sunlight maps, and training progress.
+"""
+import os
+from typing import List, Tuple, Optional, Dict, Any
+
+import numpy as np
+import matplotlib.pyplot as plt
+from matplotlib.patches import Rectangle, FancyBboxPatch
+from matplotlib.collections import PatchCollection
+import matplotlib.colors as mcolors
+
+
+# =============================================================================
+# FIXED PHYSICAL CONSTANTS (DO NOT MODIFY)
+# =============================================================================
+BUILDING_WIDTH = 30      # East-West dimension in meters
+BUILDING_DEPTH = 15      # North-South dimension in meters
+SITE_WIDTH = 200         # Site width in meters
+SITE_HEIGHT = 200        # Site height in meters
+# =============================================================================
+
+
+def visualize_layout(
+    buildings: List[Tuple[int, int]],
+    sunlight_map: Optional[np.ndarray] = None,
+    valid_mask: Optional[np.ndarray] = None,
+    save_path: Optional[str] = None,
+    title: Optional[str] = None,
+    show: bool = True,
+    figsize: Tuple[int, int] = (12, 10),
+) -> Optional[plt.Figure]:
+    """
+    Visualize a building layout on the site.
+    
+    Args:
+        buildings: List of (x, y) building center coordinates
+        sunlight_map: Optional 2D array of sunlight values
+        valid_mask: Optional 2D array of valid placement mask
+        save_path: Path to save the figure
+        title: Plot title
+        show: Whether to display the plot
+        figsize: Figure size
+    
+    Returns:
+        Matplotlib figure if show=False, else None
+    """
+    fig, ax = plt.subplots(1, 1, figsize=figsize)
+    
+    # Plot sunlight map if provided
+    if sunlight_map is not None:
+        im = ax.imshow(
+            sunlight_map,
+            origin='lower',
+            extent=[0, SITE_WIDTH, 0, SITE_HEIGHT],
+            cmap='YlOrRd',
+            alpha=0.7,
+        )
+        plt.colorbar(im, ax=ax, label='Sunlight (normalized)', shrink=0.8)
+    else:
+        # Plain background
+        ax.set_facecolor('#f0f0f0')
+    
+    # Plot site boundary
+    site_rect = Rectangle(
+        (0, 0), SITE_WIDTH, SITE_HEIGHT,
+        linewidth=2, edgecolor='black', facecolor='none',
+        linestyle='-'
+    )
+    ax.add_patch(site_rect)
+    
+    # Plot buildings
+    colors = plt.cm.Blues(np.linspace(0.4, 0.9, len(buildings)))
+    
+    for idx, (cx, cy) in enumerate(buildings):
+        # Building footprint
+        x_min = cx - BUILDING_WIDTH / 2
+        y_min = cy - BUILDING_DEPTH / 2
+        
+        building_rect = FancyBboxPatch(
+            (x_min, y_min), BUILDING_WIDTH, BUILDING_DEPTH,
+            boxstyle="round,pad=0.02",
+            linewidth=2,
+            edgecolor='darkblue',
+            facecolor=colors[idx],
+            alpha=0.8,
+        )
+        ax.add_patch(building_rect)
+        
+        # Building center marker
+        ax.plot(cx, cy, 'ko', markersize=5)
+        
+        # Building label
+        ax.annotate(
+            f'B{idx + 1}',
+            (cx, cy),
+            ha='center', va='center',
+            fontsize=10, fontweight='bold',
+            color='white',
+        )
+        
+        # Mark southern edge (for sunlight check)
+        south_y = cy - BUILDING_DEPTH / 2
+        ax.plot(
+            [x_min, x_min + BUILDING_WIDTH],
+            [south_y, south_y],
+            'r-', linewidth=2, alpha=0.7,
+        )
+    
+    # Set axis properties
+    ax.set_xlim(-5, SITE_WIDTH + 5)
+    ax.set_ylim(-5, SITE_HEIGHT + 5)
+    ax.set_aspect('equal')
+    ax.set_xlabel('X (East-West) [m]', fontsize=12)
+    ax.set_ylabel('Y (North-South) [m]', fontsize=12)
+    
+    if title:
+        ax.set_title(title, fontsize=14, fontweight='bold')
+    else:
+        ax.set_title(f'Building Layout ({len(buildings)} buildings)', fontsize=14)
+    
+    # Add legend
+    from matplotlib.lines import Line2D
+    legend_elements = [
+        Rectangle((0, 0), 1, 1, facecolor='steelblue', edgecolor='darkblue',
+                  alpha=0.8, label='Building footprint'),
+        Line2D([0], [0], color='red', linewidth=2, label='Southern edge'),
+    ]
+    ax.legend(handles=legend_elements, loc='upper right')
+    
+    # Add grid
+    ax.grid(True, alpha=0.3)
+    
+    plt.tight_layout()
+    
+    if save_path:
+        os.makedirs(os.path.dirname(save_path) if os.path.dirname(save_path) else '.', exist_ok=True)
+        plt.savefig(save_path, dpi=150, bbox_inches='tight')
+    
+    if show:
+        plt.show()
+        return None
+    else:
+        return fig
+
+
+def visualize_episode(
+    placements_history: List[Dict[str, Any]],
+    final_buildings: List[Tuple[int, int]],
+    save_path: Optional[str] = None,
+    title: Optional[str] = None,
+    show: bool = True,
+) -> Optional[plt.Figure]:
+    """
+    Visualize the progression of placements during an episode.
+    
+    Args:
+        placements_history: List of placement records
+        final_buildings: Final list of building centers
+        save_path: Path to save the figure
+        title: Plot title
+        show: Whether to display the plot
+    
+    Returns:
+        Matplotlib figure if show=False, else None
+    """
+    fig, axes = plt.subplots(1, 2, figsize=(16, 7))
+    
+    # Left plot: Final layout
+    ax1 = axes[0]
+    ax1.set_facecolor('#f0f0f0')
+    
+    # Site boundary
+    site_rect = Rectangle(
+        (0, 0), SITE_WIDTH, SITE_HEIGHT,
+        linewidth=2, edgecolor='black', facecolor='none',
+    )
+    ax1.add_patch(site_rect)
+    
+    # Valid region
+    valid_rect = Rectangle(
+        (15, 8), 170, 184,
+        linewidth=1, edgecolor='green', facecolor='lightgreen',
+        alpha=0.2, linestyle='--'
+    )
+    ax1.add_patch(valid_rect)
+    
+    # Buildings with order annotation
+    for idx, (cx, cy) in enumerate(final_buildings):
+        x_min = cx - BUILDING_WIDTH / 2
+        y_min = cy - BUILDING_DEPTH / 2
+        
+        building_rect = Rectangle(
+            (x_min, y_min), BUILDING_WIDTH, BUILDING_DEPTH,
+            linewidth=2, edgecolor='darkblue', facecolor='steelblue',
+            alpha=0.7,
+        )
+        ax1.add_patch(building_rect)
+        ax1.annotate(
+            f'{idx + 1}',
+            (cx, cy), ha='center', va='center',
+            fontsize=12, fontweight='bold', color='white',
+        )
+    
+    ax1.set_xlim(-5, SITE_WIDTH + 5)
+    ax1.set_ylim(-5, SITE_HEIGHT + 5)
+    ax1.set_aspect('equal')
+    ax1.set_xlabel('X (East-West) [m]')
+    ax1.set_ylabel('Y (North-South) [m]')
+    ax1.set_title(f'Final Layout ({len(final_buildings)} buildings)')
+    ax1.grid(True, alpha=0.3)
+    
+    # Right plot: Placement success/failure timeline
+    ax2 = axes[1]
+    
+    steps = [p['step'] for p in placements_history]
+    valid = [1 if p['valid'] else 0 for p in placements_history]
+    colors = ['green' if v else 'red' for v in valid]
+    
+    ax2.bar(steps, [1] * len(steps), color=colors, alpha=0.7, width=0.8)
+    ax2.set_xlabel('Step')
+    ax2.set_ylabel('Placement Attempt')
+    ax2.set_title('Placement Attempts (Green=Valid, Red=Invalid)')
+    ax2.set_ylim(0, 1.5)
+    
+    # Add summary text
+    valid_count = sum(valid)
+    invalid_count = len(valid) - valid_count
+    ax2.text(
+        0.95, 0.95,
+        f'Valid: {valid_count}\nInvalid: {invalid_count}\nSuccess rate: {valid_count/len(valid)*100:.1f}%',
+        transform=ax2.transAxes,
+        verticalalignment='top',
+        horizontalalignment='right',
+        fontsize=11,
+        bbox=dict(boxstyle='round', facecolor='wheat', alpha=0.5),
+    )
+    
+    if title:
+        fig.suptitle(title, fontsize=14, fontweight='bold')
+    
+    plt.tight_layout()
+    
+    if save_path:
+        os.makedirs(os.path.dirname(save_path) if os.path.dirname(save_path) else '.', exist_ok=True)
+        plt.savefig(save_path, dpi=150, bbox_inches='tight')
+    
+    if show:
+        plt.show()
+        return None
+    else:
+        return fig
+
+
+def create_layout_animation(
+    placements_history: List[Dict[str, Any]],
+    save_path: str,
+    fps: int = 2,
+) -> None:
+    """
+    Create an animation of the building placement process.
+    
+    Args:
+        placements_history: List of placement records (must include 'center' for valid)
+        save_path: Path to save the animation (e.g., 'animation.gif')
+        fps: Frames per second
+    """
+    try:
+        from matplotlib.animation import FuncAnimation, PillowWriter
+    except ImportError:
+        print("Animation requires PIL. Install with: pip install Pillow")
+        return
+    
+    fig, ax = plt.subplots(figsize=(10, 10))
+    
+    def init():
+        ax.clear()
+        ax.set_xlim(-5, SITE_WIDTH + 5)
+        ax.set_ylim(-5, SITE_HEIGHT + 5)
+        ax.set_aspect('equal')
+        return []
+    
+    def update(frame):
+        ax.clear()
+        ax.set_facecolor('#f0f0f0')
+        
+        # Site boundary
+        site_rect = Rectangle(
+            (0, 0), SITE_WIDTH, SITE_HEIGHT,
+            linewidth=2, edgecolor='black', facecolor='none',
+        )
+        ax.add_patch(site_rect)
+        
+        # Valid region
+        valid_rect = Rectangle(
+            (15, 8), 170, 184,
+            linewidth=1, edgecolor='green', facecolor='lightgreen',
+            alpha=0.2, linestyle='--'
+        )
+        ax.add_patch(valid_rect)
+        
+        # Draw buildings up to current frame
+        buildings = []
+        for p in placements_history[:frame + 1]:
+            if p['valid'] and 'center' in p:
+                buildings.append(p['center'])
+        
+        for idx, (cx, cy) in enumerate(buildings):
+            x_min = cx - BUILDING_WIDTH / 2
+            y_min = cy - BUILDING_DEPTH / 2
+            
+            alpha = 1.0 if idx == len(buildings) - 1 else 0.6
+            building_rect = Rectangle(
+                (x_min, y_min), BUILDING_WIDTH, BUILDING_DEPTH,
+                linewidth=2, edgecolor='darkblue', facecolor='steelblue',
+                alpha=alpha,
+            )
+            ax.add_patch(building_rect)
+        
+        ax.set_xlim(-5, SITE_WIDTH + 5)
+        ax.set_ylim(-5, SITE_HEIGHT + 5)
+        ax.set_aspect('equal')
+        ax.set_title(f'Step {frame + 1}: {len(buildings)} buildings')
+        ax.grid(True, alpha=0.3)
+        
+        return []
+    
+    anim = FuncAnimation(
+        fig, update, init_func=init,
+        frames=len(placements_history),
+        blit=True, repeat=False,
+    )
+    
+    os.makedirs(os.path.dirname(save_path) if os.path.dirname(save_path) else '.', exist_ok=True)
+    anim.save(save_path, writer=PillowWriter(fps=fps))
+    plt.close(fig)
+
+
+def visualize_placement_with_sunlight(
+    buildings: List[Tuple[int, int]],
+    sunlight_grid: np.ndarray,
+    episode_num: int,
+    save_path: Optional[str] = None,
+    show: bool = False,
+    figsize: Tuple[int, int] = (16, 7),
+) -> Optional[plt.Figure]:
+    """
+    Visualize building placement with sunlight heatmap in a dual-panel layout.
+    
+    Used for periodic evaluation during training to visualize final placements.
+    
+    Args:
+        buildings: List of (x, y) building center coordinates
+        sunlight_grid: 2D array of sunlight duration values (in minutes or normalized)
+        episode_num: Episode number for labeling
+        save_path: Path to save the figure
+        show: Whether to display the plot
+        figsize: Figure size
+    
+    Returns:
+        Matplotlib figure if show=False, else None
+    """
+    fig, axes = plt.subplots(1, 2, figsize=figsize)
+    
+    # ==========================================================================
+    # Left Panel: Building Layout
+    # ==========================================================================
+    ax1 = axes[0]
+    ax1.set_facecolor('#f5f5f5')
+    
+    # Site boundary
+    site_rect = Rectangle(
+        (0, 0), SITE_WIDTH, SITE_HEIGHT,
+        linewidth=2, edgecolor='black', facecolor='none',
+    )
+    ax1.add_patch(site_rect)
+    
+    # Plot buildings with gradient colors based on placement order
+    if len(buildings) > 0:
+        colors = plt.cm.Blues(np.linspace(0.4, 0.9, len(buildings)))
+        
+        for idx, (cx, cy) in enumerate(buildings):
+            x_min = cx - BUILDING_WIDTH / 2
+            y_min = cy - BUILDING_DEPTH / 2
+            
+            # Building footprint
+            building_rect = FancyBboxPatch(
+                (x_min, y_min), BUILDING_WIDTH, BUILDING_DEPTH,
+                boxstyle="round,pad=0.02",
+                linewidth=2,
+                edgecolor='darkblue',
+                facecolor=colors[idx],
+                alpha=0.85,
+            )
+            ax1.add_patch(building_rect)
+            
+            # Building label
+            ax1.annotate(
+                f'{idx + 1}',
+                (cx, cy),
+                ha='center', va='center',
+                fontsize=11, fontweight='bold',
+                color='white',
+            )
+            
+            # Southern edge marker (for sunlight check reference)
+            south_y = cy - BUILDING_DEPTH / 2
+            ax1.plot(
+                [x_min, x_min + BUILDING_WIDTH],
+                [south_y, south_y],
+                'r-', linewidth=2, alpha=0.6,
+            )
+    
+    ax1.set_xlim(-5, SITE_WIDTH + 5)
+    ax1.set_ylim(-5, SITE_HEIGHT + 5)
+    ax1.set_aspect('equal')
+    ax1.set_xlabel('X (East-West) [m]', fontsize=11)
+    ax1.set_ylabel('Y (North-South) [m]', fontsize=11)
+    ax1.set_title(f'Building Layout ({len(buildings)} buildings)', fontsize=13, fontweight='bold')
+    ax1.grid(True, alpha=0.3)
+    
+    # ==========================================================================
+    # Right Panel: Sunlight Heatmap (invalid areas shown in black)
+    # ==========================================================================
+    ax2 = axes[1]
+    
+    # Sunlight duration range: 0 to 480 minutes (input is normalized 0-1)
+    # Areas with < 120 minutes (invalid for building placement) shown in BLACK
+    # Threshold: 120/480 = 0.25 in normalized space
+    from matplotlib.colors import LinearSegmentedColormap
+    
+    # Create colormap: black (invalid) -> purple -> blue -> green -> yellow (high sunlight)
+    colors_sunlight = ['black', 'darkviolet', 'blue', 'green', 'yellow', 'orange']
+    cmap_sunlight = LinearSegmentedColormap.from_list('SunlightInvalid', colors_sunlight)
+    
+    # Create display array: invalid areas (< 120 min) = 0 (black), valid areas scaled
+    # Input sunlight_grid is normalized 0-1 (where 1.0 = 480 minutes)
+    display_grid = np.zeros_like(sunlight_grid)
+    valid_mask = sunlight_grid >= 0.25  # 120/480 = 0.25 in normalized space
+    # Invalid areas stay at 0 (black)
+    # Valid areas (>= 0.25 normalized) scaled from 0.17 to 1.0
+    display_grid[valid_mask] = 0.17 + 0.83 * (sunlight_grid[valid_mask] - 0.25) / (1.0 - 0.25)
+    display_grid = np.clip(display_grid, 0, 1)
+    
+    im = ax2.imshow(
+        display_grid,
+        origin='lower',
+        extent=[0, SITE_WIDTH, 0, SITE_HEIGHT],
+        cmap=cmap_sunlight,
+        vmin=0,
+        vmax=1,
+        aspect='equal',
+    )
+    
+    # Add colorbar with proper labels
+    cbar = plt.colorbar(im, ax=ax2, shrink=0.8, pad=0.02)
+    cbar.set_label('Sunlight Duration (minutes)', fontsize=11)
+    cbar.set_ticks([0, 0.17, 0.45, 0.72, 1.0])
+    cbar.set_ticklabels(['<120\n(invalid)', '120', '240', '360', '480'])
+    
+    # Overlay building outlines on sunlight map
+    for idx, (cx, cy) in enumerate(buildings):
+        x_min = cx - BUILDING_WIDTH / 2
+        y_min = cy - BUILDING_DEPTH / 2
+        
+        building_outline = Rectangle(
+            (x_min, y_min), BUILDING_WIDTH, BUILDING_DEPTH,
+            linewidth=2, edgecolor='blue', facecolor='none',
+            linestyle='-',
+        )
+        ax2.add_patch(building_outline)
+        
+        # Building number
+        ax2.annotate(
+            f'{idx + 1}',
+            (cx, cy),
+            ha='center', va='center',
+            fontsize=10, fontweight='bold',
+            color='blue',
+            bbox=dict(boxstyle='circle,pad=0.2', facecolor='white', alpha=0.7),
+        )
+    
+    ax2.set_xlim(0, SITE_WIDTH)
+    ax2.set_ylim(0, SITE_HEIGHT)
+    ax2.set_xlabel('X (East-West) [m]', fontsize=11)
+    ax2.set_ylabel('Y (North-South) [m]', fontsize=11)
+    ax2.set_title('Sunlight Duration Heatmap', fontsize=13, fontweight='bold')
+    
+    # Main title
+    fig.suptitle(
+        f'Periodic Evaluation - Episode {episode_num}',
+        fontsize=14, fontweight='bold', y=1.02
+    )
+    
+    plt.tight_layout()
+    
+    # Add building coordinates below the figure (outside plot area)
+    if len(buildings) > 0:
+        coord_text = 'Coordinates: ' + '  '.join([f'B{i+1}:({x},{y})' for i, (x, y) in enumerate(buildings)])
+        plt.subplots_adjust(bottom=0.12)
+        fig.text(
+            0.5, 0.02, coord_text,
+            ha='center', va='bottom',
+            fontsize=9,
+            fontfamily='monospace',
+            bbox=dict(boxstyle='round', facecolor='white', alpha=0.9, edgecolor='gray'),
+        )
+    
+    if save_path:
+        os.makedirs(os.path.dirname(save_path) if os.path.dirname(save_path) else '.', exist_ok=True)
+        plt.savefig(save_path, dpi=150, bbox_inches='tight')
+    
+    if show:
+        plt.show()
+        plt.close(fig)
+        return None
+    else:
+        plt.close(fig)
+        return fig
+
+
+def visualize_layout_with_quality(
+    buildings: List[Tuple[int, int]],
+    quality_details: Dict[str, float],
+    sunlight_map: Optional[np.ndarray] = None,
+    save_path: Optional[str] = None,
+    title: Optional[str] = None,
+    show: bool = False,
+    figsize: Tuple[int, int] = (13, 10),
+) -> Optional[plt.Figure]:
+    """
+    Visualize a building layout with quality metrics and sunlight heatmap.
+    
+    Layout: Main plot on the left, narrow info panel with sunlight colorbar on the right.
+    Areas where buildings cannot be placed (sunlight < 120 minutes) are shown in black.
+    
+    Args:
+        buildings: List of (x, y) building center coordinates
+        quality_details: Dictionary with quality scores (sunlight_score, distribution_score, combined_score)
+        sunlight_map: Optional 2D array of sunlight duration values (200x200, normalized 0-1)
+        save_path: Path to save the figure
+        title: Plot title
+        show: Whether to display the plot
+        figsize: Figure size
+    
+    Returns:
+        Matplotlib figure if show=False, else None
+    """
+    from matplotlib.gridspec import GridSpec
+    from matplotlib.colors import LinearSegmentedColormap
+    import matplotlib.cm as cm
+    
+    # Create figure with GridSpec: main plot (left) + narrow info panel (right)
+    fig = plt.figure(figsize=figsize)
+    gs = GridSpec(1, 2, width_ratios=[6, 1], wspace=0.01)
+    
+    ax_main = fig.add_subplot(gs[0])
+    ax_info = fig.add_subplot(gs[1])
+    
+    # ==========================================================================
+    # Main Plot (Left): Building Layout with Sunlight Heatmap
+    # ==========================================================================
+    
+    # Colormap for sunlight: black (invalid) -> purple -> blue -> green -> yellow
+    colors_sunlight = ['#1a1a2e', '#4a148c', '#1565c0', '#2e7d32', '#f9a825', '#ff6f00']
+    cmap_sunlight = LinearSegmentedColormap.from_list('Sunlight', colors_sunlight)
+    
+    if sunlight_map is not None:
+        # Convert to minutes (480 is max based on config)
+        sunlight_minutes = sunlight_map * 480.0
+        
+        # Create display array: invalid areas (< 120 min) = 0, valid areas scaled
+        display_sunlight = np.zeros_like(sunlight_minutes)
+        valid_mask = sunlight_minutes >= 120.0
+        # Invalid areas (< 120 min) stay at 0 (black/dark)
+        # Valid areas (>= 120 min) are scaled from 0.15 to 1.0
+        display_sunlight[valid_mask] = 0.15 + 0.85 * (sunlight_minutes[valid_mask] - 120) / (480 - 120)
+        display_sunlight = np.clip(display_sunlight, 0, 1)
+        
+        ax_main.imshow(
+            display_sunlight,
+            origin='lower',
+            extent=[0, SITE_WIDTH, 0, SITE_HEIGHT],
+            cmap=cmap_sunlight,
+            alpha=0.85,
+            vmin=0,
+            vmax=1,
+        )
+    else:
+        ax_main.set_facecolor('#2a2a3a')
+    
+    # Site boundary
+    site_rect = Rectangle(
+        (0, 0), SITE_WIDTH, SITE_HEIGHT,
+        linewidth=2, edgecolor='white', facecolor='none',
+    )
+    ax_main.add_patch(site_rect)
+    
+    # Plot quadrant divisions
+    ax_main.axhline(y=SITE_HEIGHT/2, color='white', linestyle=':', alpha=0.3, linewidth=1)
+    ax_main.axvline(x=SITE_WIDTH/2, color='white', linestyle=':', alpha=0.3, linewidth=1)
+    
+    # Plot buildings
+    if len(buildings) > 0:
+        colors = plt.cm.Blues(np.linspace(0.5, 0.95, len(buildings)))
+        
+        for idx, (cx, cy) in enumerate(buildings):
+            x_min = cx - BUILDING_WIDTH / 2
+            y_min = cy - BUILDING_DEPTH / 2
+            
+            building_rect = FancyBboxPatch(
+                (x_min, y_min), BUILDING_WIDTH, BUILDING_DEPTH,
+                boxstyle="round,pad=0.02",
+                linewidth=2,
+                edgecolor='white',
+                facecolor=colors[idx],
+                alpha=0.9,
+            )
+            ax_main.add_patch(building_rect)
+            
+            # Building label
+            ax_main.annotate(
+                f'{idx + 1}',
+                (cx, cy),
+                ha='center', va='center',
+                fontsize=10, fontweight='bold',
+                color='white',
+            )
+            
+            # Southern edge marker
+            south_y = cy - BUILDING_DEPTH / 2
+            ax_main.plot(
+                [x_min, x_min + BUILDING_WIDTH],
+                [south_y, south_y],
+                color='#ff5252', linewidth=2, alpha=0.8,
+            )
+    
+    ax_main.set_xlim(-5, SITE_WIDTH + 5)
+    ax_main.set_ylim(-5, SITE_HEIGHT + 5)
+    ax_main.set_aspect('equal')
+    ax_main.set_xlabel('X (East-West) [m]', fontsize=11, color='#333')
+    ax_main.set_ylabel('Y (North-South) [m]', fontsize=11, color='#333')
+    
+    if title:
+        ax_main.set_title(title, fontsize=14, fontweight='bold', pad=10)
+    else:
+        ax_main.set_title(f'Building Layout ({len(buildings)} buildings)', fontsize=14, fontweight='bold', pad=10)
+    
+    ax_main.grid(True, alpha=0.2, color='white')
+    
+    # ==========================================================================
+    # Info Panel (Right): Sunlight Colorbar + Quality Metrics + Coordinates
+    # ==========================================================================
+    ax_info.set_facecolor('#f5f5f5')
+    ax_info.set_xlim(0, 1)
+    ax_info.set_ylim(0, 1)
+    ax_info.axis('off')
+    
+    # --- Sunlight Colorbar ---
+    # Create a vertical colorbar manually (fills most of the narrow info panel width)
+    cbar_left = 0.0
+    cbar_width = 0.40
+    cbar_bottom = 0.55
+    cbar_height = 0.40
+    
+    # Draw colorbar gradient matching actual data mapping:
+    # - Bottom 15% (0-38 in pixel space) = solid black (invalid <120 min)
+    # - Upper 85% (38-255) = color gradient (120-480 min)
+    gradient = np.zeros((256, 1))
+    gradient[:38] = 0.0  # Invalid region: solid black
+    gradient[38:] = np.linspace(0.15, 1.0, 256 - 38).reshape(-1, 1)  # Valid region: gradient
+    
+    cbar_ax = fig.add_axes([
+        ax_info.get_position().x0 + cbar_left * ax_info.get_position().width,
+        ax_info.get_position().y0 + cbar_bottom * ax_info.get_position().height,
+        cbar_width * ax_info.get_position().width,
+        cbar_height * ax_info.get_position().height
+    ])
+    cbar_ax.imshow(gradient, aspect='auto', cmap=cmap_sunlight, origin='lower', vmin=0, vmax=1)
+    cbar_ax.set_xticks([])
+    # Tick positions: 19=middle of black region, 38=120, 110=240, 183=360, 255=480
+    cbar_ax.set_yticks([19, 38, 110, 183, 255])
+    cbar_ax.set_yticklabels(['<120\n(invalid)', '120', '240', '360', '480'], fontsize=9)
+    cbar_ax.yaxis.tick_right()
+    cbar_ax.set_title('Sunlight\n(minutes)', fontsize=10, fontweight='bold', pad=8)
+    
+    # --- Quality Metrics ---
+    combined = quality_details.get('combined_score', 0)
+    sunlight_score = quality_details.get('sunlight_score', 0)
+    distribution = quality_details.get('distribution_score', 0)
+    
+    metrics_y = 0.48
+    ax_info.text(0.05, metrics_y, 'Quality', ha='left', va='top',
+                 fontsize=12, fontweight='bold', transform=ax_info.transAxes)
+    
+    metrics_text = (
+        f"Comb: {combined:.3f}\n"
+        f"Sun:  {sunlight_score:.3f}\n"
+        f"Dist: {distribution:.3f}"
+    )
+    ax_info.text(0.05, metrics_y - 0.06, metrics_text, ha='left', va='top',
+                 fontsize=11, fontfamily='monospace', transform=ax_info.transAxes,
+                 bbox=dict(boxstyle='round,pad=0.3', facecolor='lightyellow', 
+                          edgecolor='orange', alpha=0.9))
+    
+    # --- Building Coordinates ---
+    coord_y = 0.32
+    ax_info.text(0.05, coord_y, 'Coords', ha='left', va='top',
+                 fontsize=12, fontweight='bold', transform=ax_info.transAxes)
+    
+    if len(buildings) > 0:
+        # Compact single column format
+        coord_lines = [f'{i+1}:({x},{y})' for i, (x, y) in enumerate(buildings)]
+        coord_text = '\n'.join(coord_lines)
+        
+        ax_info.text(0.05, coord_y - 0.05, coord_text, ha='left', va='top',
+                     fontsize=9, fontfamily='monospace', transform=ax_info.transAxes,
+                     bbox=dict(boxstyle='round,pad=0.2', facecolor='white', 
+                              edgecolor='gray', alpha=0.9))
+    
+    if save_path:
+        os.makedirs(os.path.dirname(save_path) if os.path.dirname(save_path) else '.', exist_ok=True)
+        plt.savefig(save_path, dpi=150, bbox_inches='tight', facecolor='white')
+    
+    if show:
+        plt.show()
+        plt.close(fig)
+        return None
+    else:
+        plt.close(fig)
+        return fig
+
+
+def generate_final_layouts(
+    model_path: str,
+    output_dir: str,
+    n_layouts: int = 10,
+    max_buildings: Optional[int] = None,
+    use_mock: bool = True,
+    seed: int = 42,
+) -> Dict[str, Any]:
+    """
+    Generate and save multiple layout diagrams from a trained model.
+    
+    Runs n_layouts evaluation episodes with the trained model and saves
+    visualization diagrams for each layout.
+    
+    Args:
+        model_path: Path to the trained model (.zip file)
+        output_dir: Directory to save the layout diagrams
+        n_layouts: Number of layouts to generate
+        max_buildings: Maximum buildings per layout (None = no limit)
+        use_mock: Whether to use mock simulation
+        seed: Random seed for reproducibility
+    
+    Returns:
+        Dictionary with summary statistics and best layout info
+    """
+    import sys
+    from pathlib import Path
+    
+    # Ensure project root is in path
+    project_root = Path(__file__).parent.parent
+    if str(project_root) not in sys.path:
+        sys.path.insert(0, str(project_root))
+    
+    from sb3_contrib import MaskablePPO
+    from sb3_contrib.common.wrappers import ActionMasker
+    from envs.building_layout_env import BuildingLayoutEnv
+    
+    # Create output directory
+    os.makedirs(output_dir, exist_ok=True)
+    
+    print(f"\n{'='*60}")
+    print("GENERATING FINAL LAYOUT DIAGRAMS")
+    print(f"{'='*60}")
+    print(f"Model: {model_path}")
+    print(f"Output: {output_dir}")
+    print(f"Layouts: {n_layouts}")
+    if max_buildings:
+        print(f"Max buildings: {max_buildings}")
+    print(f"{'='*60}\n")
+    
+    # Load model
+    model = MaskablePPO.load(model_path)
+    
+    def mask_fn(env):
+        return env.get_action_mask()
+    
+    # Run evaluation episodes
+    all_results = []
+    best_quality = 0.0
+    best_idx = 0
+    best_layout = []
+    best_details = {}
+    best_sunlight_grid = None
+    
+    for ep in range(n_layouts):
+        # Create fresh environment for each episode
+        env = BuildingLayoutEnv(
+            use_mock_simulation=use_mock,
+            max_buildings=max_buildings,
+            remain_threshold=0.001,
+            render_mode='rgb_array',
+        )
+        env = ActionMasker(env, mask_fn)
+        
+        obs, info = env.reset(seed=seed + ep)
+        done = False
+        step_count = 0
+        
+        while not done:
+            # Get action mask from environment
+            action_masks = env.unwrapped.action_mask_1d
+            if action_masks is None:
+                action_masks = env.unwrapped.get_action_mask()
+            
+            # Check if any valid actions remain
+            if not np.any(action_masks):
+                print(f"    Episode {ep+1}: No valid actions at step {step_count}")
+                break
+            
+            # Predict with action mask for MaskablePPO
+            # Use deterministic policy for reproducible final layouts
+            action, _ = model.predict(obs, deterministic=True, action_masks=action_masks)
+            obs, reward, terminated, truncated, info = env.step(action)
+            done = terminated or truncated
+            step_count += 1
+        
+        # Get final layout and quality
+        buildings = list(env.unwrapped.buildings)
+        quality, details = env.unwrapped.compute_layout_quality()
+        
+        # Get sunlight grid for visualization using proper simulator method
+        sunlight_grid = None
+        if not use_mock and len(buildings) > 0:
+            from envs.sunlight_wrapper import SunlightSimulator
+            sim = SunlightSimulator()
+            sunlight_matrix = sim.get_sunlight_matrix(buildings)
+            # Normalize to 0-1 (max 480 minutes from config)
+            sunlight_grid = np.clip(sunlight_matrix / 480.0, 0.0, 1.0)
+        elif hasattr(env.unwrapped, 'sunlight_grid') and env.unwrapped.sunlight_grid is not None:
+            sunlight_grid = env.unwrapped.sunlight_grid.copy()
+        
+        result = {
+            'episode': ep + 1,
+            'buildings': buildings,
+            'num_buildings': len(buildings),
+            'quality': quality,
+            'details': details,
+        }
+        all_results.append(result)
+        
+        # Track best
+        if quality > best_quality:
+            best_quality = quality
+            best_idx = ep
+            best_layout = buildings
+            best_details = details
+            best_sunlight_grid = sunlight_grid
+        
+        # Save visualization with sunlight heatmap
+        save_path = os.path.join(output_dir, f'layout_{ep + 1:02d}.png')
+        visualize_layout_with_quality(
+            buildings=buildings,
+            quality_details=details,
+            sunlight_map=sunlight_grid,
+            save_path=save_path,
+            title=f'Layout {ep + 1}: {len(buildings)} buildings, Quality={quality:.4f}',
+            show=False,
+        )
+        
+        print(f"  Layout {ep + 1:2d}: {len(buildings)} buildings, "
+              f"Quality={quality:.4f} (S={details.get('sunlight_score', 0):.3f}, "
+              f"D={details.get('distribution_score', 0):.3f})")
+        
+        env.close()
+    
+    # Save best layout with special name and sunlight heatmap
+    best_save_path = os.path.join(output_dir, 'best_layout.png')
+    visualize_layout_with_quality(
+        buildings=best_layout,
+        quality_details=best_details,
+        sunlight_map=best_sunlight_grid,
+        save_path=best_save_path,
+        title=f'BEST Layout: {len(best_layout)} buildings, Quality={best_quality:.4f}',
+        show=False,
+    )
+    
+    # Summary statistics
+    qualities = [r['quality'] for r in all_results]
+    building_counts = [r['num_buildings'] for r in all_results]
+    
+    # Convert numpy types to native Python types for JSON serialization
+    def convert_to_native(obj):
+        """Recursively convert numpy types to native Python types."""
+        if isinstance(obj, np.floating):
+            return float(obj)
+        elif isinstance(obj, np.integer):
+            return int(obj)
+        elif isinstance(obj, np.ndarray):
+            return obj.tolist()
+        elif isinstance(obj, dict):
+            return {k: convert_to_native(v) for k, v in obj.items()}
+        elif isinstance(obj, list):
+            return [convert_to_native(v) for v in obj]
+        elif isinstance(obj, tuple):
+            return tuple(convert_to_native(v) for v in obj)
+        return obj
+    
+    best_layout_native = [(int(x), int(y)) for x, y in best_layout]
+    best_details_native = convert_to_native(best_details)
+    all_results_native = convert_to_native(all_results)
+    
+    summary = {
+        'n_layouts': n_layouts,
+        'best_quality': float(best_quality),
+        'best_layout': best_layout_native,
+        'best_details': best_details_native,
+        'mean_quality': float(np.mean(qualities)),
+        'std_quality': float(np.std(qualities)),
+        'mean_buildings': float(np.mean(building_counts)),
+        'all_results': all_results_native,
+    }
+    
+    # Save summary JSON
+    import json
+    summary_path = os.path.join(output_dir, 'layouts_summary.json')
+    with open(summary_path, 'w') as f:
+        json.dump(summary, f, indent=2)
+    
+    print(f"\n{'='*60}")
+    print("SUMMARY")
+    print(f"{'='*60}")
+    print(f"Best quality: {best_quality:.4f} (Layout {best_idx + 1})")
+    print(f"Mean quality: {np.mean(qualities):.4f} +/- {np.std(qualities):.4f}")
+    print(f"Mean buildings: {np.mean(building_counts):.1f}")
+    print(f"Best layout: {best_layout}")
+    print(f"\nDiagrams saved to: {output_dir}/")
+    print(f"Summary saved to: {summary_path}")
+    print(f"{'='*60}\n")
+    
+    return summary
+
+
+def plot_training_curves(
+    log_dir: str,
+    save_path: Optional[str] = None,
+    show: bool = True,
+) -> Optional[plt.Figure]:
+    """
+    Plot training curves from TensorBoard logs.
+    
+    Args:
+        log_dir: Directory containing TensorBoard logs
+        save_path: Path to save the figure
+        show: Whether to display the plot
+    
+    Returns:
+        Matplotlib figure if show=False, else None
+    """
+    try:
+        from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+    except ImportError:
+        print("This function requires tensorboard. Install with: pip install tensorboard")
+        return None
+    
+    # Find event files
+    event_files = []
+    for root, dirs, files in os.walk(log_dir):
+        for file in files:
+            if 'events.out.tfevents' in file:
+                event_files.append(os.path.join(root, file))
+    
+    if not event_files:
+        print(f"No TensorBoard event files found in {log_dir}")
+        return None
+    
+    # Load latest event file
+    event_acc = EventAccumulator(event_files[-1])
+    event_acc.Reload()
+    
+    # Get available scalars
+    tags = event_acc.Tags().get('scalars', [])
+    
+    if not tags:
+        print("No scalar data found in logs")
+        return None
+    
+    # Plot common metrics
+    fig, axes = plt.subplots(2, 2, figsize=(14, 10))
+    
+    metrics_to_plot = [
+        ('rollout/ep_rew_mean', 'Episode Reward (Mean)'),
+        ('rollout/ep_len_mean', 'Episode Length (Mean)'),
+        ('train/loss', 'Training Loss'),
+        ('train/entropy_loss', 'Entropy Loss'),
+    ]
+    
+    for ax, (tag, label) in zip(axes.flat, metrics_to_plot):
+        if tag in tags:
+            events = event_acc.Scalars(tag)
+            steps = [e.step for e in events]
+            values = [e.value for e in events]
+            ax.plot(steps, values)
+            ax.set_xlabel('Steps')
+            ax.set_ylabel(label)
+            ax.set_title(label)
+            ax.grid(True, alpha=0.3)
+        else:
+            ax.text(0.5, 0.5, f'{tag}\nnot found', ha='center', va='center')
+    
+    plt.tight_layout()
+    
+    if save_path:
+        plt.savefig(save_path, dpi=150, bbox_inches='tight')
+    
+    if show:
+        plt.show()
+        return None
+    else:
+        return fig
+

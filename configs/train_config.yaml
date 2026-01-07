@@ -1,0 +1,171 @@
+# =============================================================================
+# PPO Training Configuration
+# =============================================================================
+
+# =============================================================================
+# ALGORITHM: PPO (Proximal Policy Optimization)
+# =============================================================================
+algorithm: "PPO"
+
+# =============================================================================
+# POLICY CONFIGURATION
+# =============================================================================
+policy:
+  type: "CnnPolicy"  # CNN-based policy for spatial observations
+  
+  # Custom feature extractor configuration
+  features_extractor:
+    class: "CustomCNN"
+    features_dim: 256  # Output dimension of feature extractor
+
+# =============================================================================
+# PPO HYPERPARAMETERS
+# =============================================================================
+ppo:
+  # Learning rate
+  learning_rate: 0.0003
+  
+  # Number of steps to run per environment per update
+  n_steps: 2048
+  
+  # Minibatch size for optimization
+  batch_size: 64
+  
+  # Number of epochs when optimizing the surrogate loss
+  n_epochs: 10
+  
+  # Discount factor
+  gamma: 0.99
+  
+  # Factor for trade-off of bias vs variance for GAE
+  gae_lambda: 0.95
+  
+  # Clipping parameter for PPO
+  clip_range: 0.2
+  
+  # Clipping parameter for value function (None = no clipping)
+  clip_range_vf: null
+  
+  # Whether to normalize advantage
+  normalize_advantage: true
+  
+  # Entropy coefficient for loss calculation
+  ent_coef: 0.01
+  
+  # Value function coefficient for loss calculation
+  vf_coef: 0.5
+  
+  # Maximum value for gradient clipping
+  max_grad_norm: 0.5
+  
+  # Whether to use SDE (State Dependent Exploration)
+  use_sde: false
+  
+  # Sample a new noise matrix every n steps when using SDE
+  sde_sample_freq: -1
+
+# =============================================================================
+# TRAINING CONFIGURATION
+# =============================================================================
+training:
+  # Total timesteps for training
+  total_timesteps: 1000000
+  
+  # Number of parallel environments
+  n_envs: 4
+  
+  # Logging frequency (in timesteps)
+  log_interval: 10
+  
+  # Evaluation frequency (in timesteps)
+  eval_freq: 10000
+  
+  # Number of evaluation episodes
+  n_eval_episodes: 5
+  
+  # Save model every N timesteps
+  save_freq: 50000
+  
+  # Random seed for reproducibility
+  seed: 42
+
+# =============================================================================
+# ENVIRONMENT SETTINGS
+# =============================================================================
+environment:
+  # Use mock simulation for faster training (set to false for real simulation)
+  use_mock_simulation: true
+  
+  # Maximum buildings per episode
+  max_buildings: 10
+  
+  # Render mode during training (null = no rendering)
+  render_mode: null
+
+# =============================================================================
+# DYNAMIC PENALTY CONFIGURATION
+# For sunlight violations (geometric constraints use action masking)
+# =============================================================================
+penalty:
+  # Window size K for computing invalid_rate
+  window_k: 50
+  
+  # Weight for invalid_rate^2 term in penalty formula
+  alpha: 1.0
+  
+  # Weight for 1/remain term in penalty formula
+  gamma: 0.1
+  
+  # Base penalty floor (minimum penalty)
+  epsilon: 0.05
+  
+  # Episode termination threshold (fraction of initial valid area)
+  remain_threshold: 0.001
+
+# =============================================================================
+# PATHS
+# =============================================================================
+paths:
+  # Directory for saving models
+  model_dir: "models/"
+  
+  # Directory for TensorBoard logs
+  log_dir: "logs/"
+  
+  # Best model path
+  best_model_path: "models/best_model.zip"
+  
+  # Final model path
+  final_model_path: "models/final_model.zip"
+
+# =============================================================================
+# CALLBACKS
+# =============================================================================
+callbacks:
+  # Enable TensorBoard logging
+  tensorboard: true
+  
+  # Enable checkpoint callback
+  checkpoint: true
+  
+  # Enable eval callback (saves best model)
+  eval_callback: true
+  
+  # Early stopping (stop if no improvement for N evaluations)
+  early_stopping:
+    enabled: false
+    patience: 10
+    min_improvement: 0.01
+  
+  # Periodic evaluation with visualization
+  # Renders building placement and sunlight heatmap every X episodes
+  periodic_eval:
+    # Enable periodic evaluation visualization
+    enabled: true
+    
+    # Render evaluation every N episodes
+    episode_interval: 100
+    
+    # Output directory for rendered images
+    output_dir: "eval_renders/"
+

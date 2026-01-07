@@ -1,0 +1,96 @@
+# =============================================================================
+# Building Layout Environment Configuration
+# =============================================================================
+
+# =============================================================================
+# FIXED PHYSICAL CONSTANTS (DO NOT MODIFY)
+# These values are determined by the external simulation environment (test.py)
+# and represent the real-world constraints of the building layout problem.
+# =============================================================================
+building:
+  width: 30       # East-West dimension in meters
+  depth: 15       # North-South dimension in meters
+  height: 54      # Building height in meters
+
+site:
+  width: 200      # Site width in meters (East-West)
+  height: 200     # Site height in meters (North-South)
+
+sampling_resolution: 1.0  # Simulation sampling point spacing in meters (1m grid)
+# =============================================================================
+
+# =============================================================================
+# ACTION SPACE CONSTRAINTS
+# Valid building center coordinate ranges (1 meter resolution)
+# =============================================================================
+valid_center_x:
+  min: 15         # building.width / 2
+  max: 185        # site.width - building.width / 2
+
+valid_center_y:
+  min: 8          # Rounded up from building.depth / 2 = 7.5
+  max: 192        # Rounded down from site.height - building.depth / 2 = 192.5
+# =============================================================================
+
+# =============================================================================
+# HARD SPACING CONSTRAINTS (Enforced via prior action mask - CANNOT be violated)
+# These constraints are absolute and enforced through action masking.
+# The agent cannot select actions that would violate these constraints.
+# =============================================================================
+spacing:
+  # Spacing coefficient for N-S distance calculation
+  coefficient: 1.2
+  
+  # East-West spacing: When buildings are side-by-side (overlapping N-S projections),
+  # E-W spacing must equal building frontage (building.width = 30m)
+  # This enforces staggered placement in E-W direction
+  east_west: 30.0   # Minimum E-W spacing = building frontage (meters)
+  
+  # North-South spacing: When buildings overlap in E-W (stacked N-S),
+  # N-S spacing = building.height × coefficient = 54 × 1.2 = 64.8m
+  # This ensures adequate sunlight access between rows
+  north_south: 64.8 # Minimum N-S spacing = height × coefficient (meters)
+# =============================================================================
+
+# =============================================================================
+# SUNLIGHT CONSTRAINTS
+# =============================================================================
+sunlight:
+  min_daylight: 120  # Minimum daylight duration at southern edge (minutes)
+  normalization_max: 480  # Maximum daylight for normalization (8 hours = 480 minutes)
+# =============================================================================
+
+# =============================================================================
+# EPISODE CONFIGURATION
+# =============================================================================
+episode:
+  max_buildings: 10  # Maximum buildings per episode
+  max_steps: 100     # Maximum steps per episode
+# =============================================================================
+
+# =============================================================================
+# REWARD CONFIGURATION
+# =============================================================================
+rewards:
+  valid_placement: 1.0    # Reward for successful building placement
+  invalid_placement: -0.1 # Penalty for invalid placement attempt
+# =============================================================================
+
+# =============================================================================
+# OBSERVATION SPACE
+# Shape: (C, H, W) = (4, 200, 200)
+# =============================================================================
+observation:
+  channels:
+    - name: occupancy
+      description: "Binary grid (0=empty, 1=building)"
+    - name: height
+      description: "Normalized building height (0-1)"
+    - name: sunlight
+      description: "Normalized sunlight duration (0-1)"
+    - name: valid_mask
+      description: "Valid placement positions (0-1)"
+  height: 200
+  width: 200
+# =============================================================================
+
