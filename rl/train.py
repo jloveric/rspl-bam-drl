@@ -783,21 +783,24 @@ class TerminationCallback(BaseCallback):
                         self.episodes_since_curriculum_advance = 0
                         self.successes_at_current_target = 0
                     else:
-                        # We succeeded at current target before (it's at physical limit)
-                        # Terminate training - best_buildings is the maximum achievable
-                        print(f"\n{'='*70}")
-                        print(f"🏆 PHASE 1 COMPLETE - PHYSICAL LIMIT REACHED!")
-                        print(f"   Target {self.curriculum_target} appears to be at physical limit")
-                        print(f"   Achieved {self.successes_at_current_target} success(es) in "
-                              f"{self.episodes_since_curriculum_advance} episodes ({curriculum_success_pct*100:.1f}%)")
-                        print(f"   Best achievable: {self.best_buildings} buildings")
-                        print(f"   (Terminating: success rate too low to reliably train)")
-                        print(f"   Total episodes: {self.total_episodes}")
-                        print(f"{'='*70}\n")
-                        self.termination_triggered = True
+                        # We succeeded at current target before but success rate dropped
+                        # DON'T terminate - plateaus are normal in RL
+                        # Just log and continue training with increased exploration
+                        if stagnation_episodes == self.curriculum_stagnation_threshold:
+                            print(f"\n{'='*70}")
+                            print(f"📊 PLATEAU DETECTED - CONTINUING TRAINING")
+                            print(f"   Target {self.curriculum_target} has {curriculum_success_pct*100:.1f}% success rate")
+                            print(f"   Best achieved: {self.best_buildings} buildings")
+                            print(f"   Successes at target: {self.successes_at_current_target}")
+                            print(f"   (Continuing: plateaus are normal, exploration will help)")
+                            print(f"{'='*70}\n")
+                        
+                        # Reset stagnation counter to prevent repeated messages
+                        # but keep successes_at_current_target for tracking
+                        self.episodes_since_curriculum_advance = 0
                 
-                # Log stagnation warning periodically
-                elif stagnation_episodes > 0 and stagnation_episodes % 200 == 0:
+                # Log stagnation warning periodically (every 500 episodes during plateau)
+                elif stagnation_episodes > 0 and stagnation_episodes % 500 == 0:
                     print(f"\n⚠️ Curriculum stagnation warning: Target {self.curriculum_target}, "
                           f"success rate {curriculum_success_pct*100:.1f}%, "
                           f"stuck for {stagnation_episodes} episodes "
@@ -839,6 +842,7 @@ class TerminationCallback(BaseCallback):
                     print(f"   Model can reliably place {self.best_buildings} buildings")
                     print(f"   Total episodes: {self.total_episodes}")
                     print(f"{'='*70}\n")
+        
     
     def _on_training_end(self):
         """Save summary and best model when training ends."""
@@ -1314,7 +1318,7 @@ def main():
     parser.add_argument('--max-buildings', type=int, default=None,
                         help='Maximum buildings for Phase 2 (required if --phase2)')
     parser.add_argument('--max-episodes', type=int, default=10000,
-                        help='Maximum total episodes for Phase 2 (default: 10000)')
+                        help='Maximum total episodes for Phase 2 only (default: 10000). Phase 1 runs until reliability or manual stop.')
     parser.add_argument('--load-model', type=str, default=None,
                         help='Path to model to load (for Phase 2 continuation)')
     parser.add_argument('--from-scratch', action='store_true',
@@ -1572,7 +1576,7 @@ def main():
         callback.termination_threshold = args.termination_threshold
         callback.base_ent_coef = args.ent_coef
         callback.current_ent_coef = args.ent_coef
-        # Set stagnation parameters
+        # Set stagnation parameters (for curriculum rollback, NOT termination)
         callback.curriculum_stagnation_threshold = args.stagnation_threshold
         callback.curriculum_grace_period = args.stagnation_grace
     

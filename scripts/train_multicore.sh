@@ -58,8 +58,9 @@ RELIABILITY_WINDOW=50       # Faster adaptation (was 100)
 
 # Curriculum stagnation parameters (handles physical limits)
 # When curriculum target is at physical limit, success rate drops to ~0%
-# These parameters detect this and either roll back or terminate
-STAGNATION_THRESHOLD=1000   # Episodes with <5% success before action
+# These parameters detect when to roll back curriculum (NOT terminate)
+# Phase 1 training only ends when reliability is achieved OR manual stop (Ctrl+C)
+STAGNATION_THRESHOLD=1000   # Episodes with <5% success before curriculum rollback
 STAGNATION_GRACE=200        # Grace period after curriculum advance
 
 # Phase control
@@ -164,7 +165,7 @@ while [[ $# -gt 0 ]]; do
             echo "  --curriculum-threshold N  Success rate to advance (default: 0.7)"
             echo "  --termination-threshold N Success rate to stop (default: 0.95)"
             echo "  --reliability-window N    Episodes window (default: 50)"
-            echo "  --stagnation-threshold N  Episodes with <5% before stagnation action (default: 1000)"
+            echo "  --stagnation-threshold N  Episodes with <5% before curriculum rollback (default: 1000)"
             echo "  --stagnation-grace N      Grace period after curriculum advance (default: 200)"
             echo "  --phase2           Run Phase 2 (layout optimization)"
             echo "  --max-buildings N  Max buildings for Phase 2"
@@ -242,8 +243,9 @@ echo "Curriculum Learning:"
 echo "  - Advancement threshold: $CURRICULUM_THRESHOLD ($(awk "BEGIN {printf \"%.0f\", $CURRICULUM_THRESHOLD * 100}")% success)"
 echo "  - Termination threshold: $TERMINATION_THRESHOLD ($(awk "BEGIN {printf \"%.0f\", $TERMINATION_THRESHOLD * 100}")% at best)"
 echo "  - Reliability window: $RELIABILITY_WINDOW episodes"
-echo "  - Stagnation threshold: $STAGNATION_THRESHOLD episodes (handles physical limits)"
+echo "  - Stagnation threshold: $STAGNATION_THRESHOLD episodes (triggers curriculum rollback, NOT termination)"
 echo "  - Stagnation grace period: $STAGNATION_GRACE episodes"
+echo "  - Phase 1 runs until: reliability achieved OR manual stop (Ctrl+C)"
 echo ""
 echo "Anti-Plateau Features:"
 echo "  - Checkpoints saved on: curriculum advancement, new best"
