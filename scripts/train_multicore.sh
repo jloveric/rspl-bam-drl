@@ -7,6 +7,7 @@
 # - GPUs 1-7: Workers (GPU-accelerated sunlight simulation)
 #
 # Features:
+# - Multi-scene support: train with different obstacle configurations
 # - Automatic checkpoints on curriculum advancement and new best discovery
 # - Layout visualization saved on new records
 # - Adaptive entropy: increases exploration when stuck at plateau
@@ -14,8 +15,9 @@
 # - Hindsight bonus for remaining valid spots at termination
 #
 # Usage:
-#   ./scripts/train_multicore.sh                    # Distributed: 1 learner + 7 workers
+#   ./scripts/train_multicore.sh                    # Distributed with empty scene
 #   ./scripts/train_multicore.sh --single-gpu       # Single GPU mode
+#   ./scripts/train_multicore.sh --scene scenes/scene2_center_barrier/scene.yaml  # With obstacles
 #
 
 set -e
@@ -67,6 +69,11 @@ STAGNATION_GRACE=200        # Grace period after curriculum advance
 PHASE2=false
 MAX_BUILDINGS=""
 LOAD_MODEL=""
+
+# Scene configuration
+# Scene file path (e.g., "scenes/scene2_center_barrier/scene.yaml")
+# If empty, uses the default empty scene (no obstacles)
+SCENE="scenes/scene2_center_barrier/scene.yaml"
 
 # Parse arguments
 while [[ $# -gt 0 ]]; do
@@ -139,6 +146,10 @@ while [[ $# -gt 0 ]]; do
             LOAD_MODEL="$2"
             shift 2
             ;;
+        --scene)
+            SCENE="$2"
+            shift 2
+            ;;
         --help|-h)
             echo "Usage: $0 [OPTIONS]"
             echo ""
@@ -170,6 +181,12 @@ while [[ $# -gt 0 ]]; do
             echo "  --phase2           Run Phase 2 (layout optimization)"
             echo "  --max-buildings N  Max buildings for Phase 2"
             echo "  --load-model PATH  Path to model to load"
+            echo "  --scene PATH       Scene YAML file (e.g., scenes/scene2_center_barrier/scene.yaml)"
+            echo "                     If not specified, uses empty scene (no obstacles)"
+            echo ""
+            echo "Available scenes:"
+            echo "  scenes/scene1_empty/scene.yaml           - Empty site (default)"
+            echo "  scenes/scene2_center_barrier/scene.yaml  - 30x30m barrier in center"
             echo ""
             exit 0
             ;;
@@ -238,6 +255,11 @@ echo "  - Learning rate: $LR"
 echo "  - Entropy coef: $ENT_COEF (adaptive: up to 3x when stuck)"
 echo "  - PPO epochs: $N_EPOCHS"
 echo "  - Seed: $SEED"
+if [ -n "$SCENE" ]; then
+    echo "  - Scene: $SCENE"
+else
+    echo "  - Scene: (empty - no obstacles)"
+fi
 echo ""
 echo "Curriculum Learning:"
 echo "  - Advancement threshold: $CURRICULUM_THRESHOLD ($(awk "BEGIN {printf \"%.0f\", $CURRICULUM_THRESHOLD * 100}")% success)"
@@ -284,6 +306,10 @@ fi
 
 if [ -n "$LOAD_MODEL" ]; then
     CMD="$CMD --load-model $LOAD_MODEL"
+fi
+
+if [ -n "$SCENE" ]; then
+    CMD="$CMD --scene $SCENE"
 fi
 
 # Run training

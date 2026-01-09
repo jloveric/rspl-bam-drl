@@ -32,6 +32,10 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
     - With SubprocVecEnv, class-level variables don't sync across processes
     - Instance variables (_synced_*) are synced from callback via env_method()
     
+    Scene Support:
+    - Accepts scene_path parameter to load scene obstacles
+    - Scene obstacles block building placement and cast shadows
+    
     Curriculum Learning:
     - Start with curriculum_target = 1
     - Advance curriculum when 80% of last 100 episodes achieve target

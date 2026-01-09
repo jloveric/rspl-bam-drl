@@ -3,6 +3,18 @@
 # =============================================================================
 
 # =============================================================================
+# SCENE CONFIGURATION
+# Scene files define site obstacles (fountains, boundary structures, etc.)
+# that block building placement and cast shadows in sunlight simulation.
+# =============================================================================
+scene:
+  file: "scenes/empty.yaml"  # Default scene (no obstacles)
+  # Alternative scenes:
+  # - "scenes/center_fountain.yaml"   # Fountain in center
+  # - "scenes/edge_obstacles.yaml"    # Obstacles at site edges
+# =============================================================================
+
+# =============================================================================
 # FIXED PHYSICAL CONSTANTS (DO NOT MODIFY)
 # These values are determined by the external simulation environment (test.py)
 # and represent the real-world constraints of the building layout problem.

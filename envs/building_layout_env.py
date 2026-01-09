@@ -8,9 +8,11 @@ import gymnasium as gym
 from gymnasium import spaces
 import numpy as np
 import torch
+from pathlib import Path
 from typing import List, Tuple, Dict, Any, Optional
 
 from envs.sunlight_wrapper import SunlightSimulator
+from utils.scene_loader import Scene, Obstacle, load_scene
 
 
 # =============================================================================
@@ -106,6 +108,8 @@ class BuildingLayoutEnv(gym.Env):
         phase2_mode: bool = False,
         # Force CPU for sunlight simulation (for multiprocessing workers)
         force_cpu: bool = False,
+        # Scene configuration
+        scene_path: Optional[str] = None,
     ):
         """
         Initialize the building layout environment.
@@ -124,6 +128,7 @@ class BuildingLayoutEnv(gym.Env):
             remain_threshold: Episode termination threshold (fraction of initial valid area).
                              Episode ends when remain < remain_threshold.
             phase2_mode: If True, use Phase 2 reward function (quality-only, no count rewards)
+            scene_path: Path to scene YAML file. If None, uses empty scene (no obstacles).
         """
         super().__init__()
         
@@ -135,6 +140,13 @@ class BuildingLayoutEnv(gym.Env):
         self.render_mode = render_mode
         self.phase2_mode = phase2_mode
         self.force_cpu = force_cpu
+        self.scene_path = scene_path
+        
+        # Load scene (obstacles for placement constraints and shadow casting)
+        if scene_path is not None:
+            self.scene = load_scene(scene_path)
+        else:
+            self.scene = Scene.empty()
         
         # Dynamic penalty hyperparameters
         self.K = penalty_window_k
@@ -144,7 +156,8 @@ class BuildingLayoutEnv(gym.Env):
         self.remain_threshold = remain_threshold
         
         # Initialize sunlight simulator (force_cpu for multiprocessing workers)
-        self.simulator = SunlightSimulator(force_cpu=force_cpu)
+        # Pass scene obstacles to simulator for shadow casting
+        self.simulator = SunlightSimulator(force_cpu=force_cpu, obstacles=self.scene.obstacles)
         
         # Define observation space: (4, 200, 200) normalized to [0, 1]
         self.observation_space = spaces.Box(
@@ -195,10 +208,25 @@ class BuildingLayoutEnv(gym.Env):
     def __setstate__(self, state):
         """Restore the environment from pickle."""
         self.__dict__.update(state)
-        # Recreate the simulator with same settings
+        
+        # Reload scene if path was provided (scene object should be picklable)
+        if not hasattr(self, 'scene') or self.scene is None:
+            scene_path = getattr(self, 'scene_path', None)
+            if scene_path is not None:
+                from utils.scene_loader import load_scene
+                self.scene = load_scene(scene_path)
+            else:
+                from utils.scene_loader import Scene
+                self.scene = Scene.empty()
+        
+        # Recreate the simulator with same settings and obstacles
         from envs.sunlight_wrapper import SunlightSimulator
         try:
-            self.simulator = SunlightSimulator(force_cpu=getattr(self, 'force_cpu', False))
+            obstacles = self.scene.obstacles if hasattr(self, 'scene') else []
+            self.simulator = SunlightSimulator(
+                force_cpu=getattr(self, 'force_cpu', False),
+                obstacles=obstacles
+            )
         except Exception as e:
             import sys
             print(f"Warning: Failed to recreate simulator in __setstate__: {e}", file=sys.stderr)
@@ -236,9 +264,16 @@ class BuildingLayoutEnv(gym.Env):
         self.valid_mask = self._compute_valid_mask()
         
         # Run initial simulation (no buildings) and compute sunlight feasibility
+        # This also includes obstacle shadows in the sunlight grid
         if not self.use_mock_simulation and self.simulator is not None:
             self.sunlight_sim_result = self.simulator.run_simulation([])
             self.sunlight_feasibility_mask = self._compute_sunlight_feasibility_mask(self.sunlight_sim_result)
+            # Update sunlight_grid with initial simulation results (includes obstacle shadows)
+            try:
+                self.sunlight_grid = self.simulator.get_sunlight_matrix([])
+                self.sunlight_grid = np.clip(self.sunlight_grid / 480.0, 0.0, 1.0)
+            except Exception:
+                pass  # Keep default grid on failure
         elif not self.use_mock_simulation and self.simulator is None:
             # Fallback if simulator failed to initialize
             import sys
@@ -267,6 +302,8 @@ class BuildingLayoutEnv(gym.Env):
             'valid_actions_remaining': self.initial_valid_count,
             'remain': 1.0,
             'action_mask': self.action_mask_1d,  # For MaskablePPO
+            'scene_name': self.scene.name,
+            'num_obstacles': len(self.scene.obstacles),
         }
         
         return observation, info
@@ -751,6 +788,7 @@ class BuildingLayoutEnv(gym.Env):
         2. No overlap: Buildings cannot physically overlap
         3. E-W spacing: When side-by-side (N-S overlap), spacing >= frontage (30m)
         4. N-S spacing: When stacked (E-W overlap), spacing >= height × 1.2 (64.8m)
+        5. Obstacle avoidance: Buildings cannot overlap with scene obstacles
         
         Args:
             x: Proposed building center X coordinate
@@ -763,7 +801,12 @@ class BuildingLayoutEnv(gym.Env):
         if not (VALID_X_MIN <= x <= VALID_X_MAX and VALID_Y_MIN <= y <= VALID_Y_MAX):
             return False, 'out_of_bounds'
         
-        # 2 & 3. Check against existing buildings
+        # 2. Check against scene obstacles
+        for obstacle in self.scene.obstacles:
+            if obstacle.overlaps_building(x, y, BUILDING_WIDTH, BUILDING_DEPTH):
+                return False, 'obstacle_collision'
+        
+        # 3 & 4. Check against existing buildings
         for (ex, ey) in self.buildings:
             dx = abs(x - ex)  # Center distance East-West
             dy = abs(y - ey)  # Center distance North-South
@@ -941,6 +984,23 @@ class BuildingLayoutEnv(gym.Env):
         
         # Start with all positions in valid range as valid
         mask[VALID_Y_MIN:VALID_Y_MAX+1, VALID_X_MIN:VALID_X_MAX+1] = 1.0
+        
+        # Exclude positions blocked by scene obstacles
+        for obstacle in self.scene.obstacles:
+            # Calculate exclusion zone around obstacle (building cannot overlap)
+            # Center distance must be > (building_half + obstacle_half) to avoid overlap
+            half_bw = BUILDING_WIDTH / 2
+            half_bd = BUILDING_DEPTH / 2
+            half_ow = obstacle.width / 2
+            half_od = obstacle.depth / 2
+            
+            # Exclusion zone boundaries (building centers that would overlap)
+            x_excl_min = max(VALID_X_MIN, int(obstacle.x - half_bw - half_ow))
+            x_excl_max = min(VALID_X_MAX, int(obstacle.x + half_bw + half_ow))
+            y_excl_min = max(VALID_Y_MIN, int(obstacle.y - half_bd - half_od))
+            y_excl_max = min(VALID_Y_MAX, int(obstacle.y + half_bd + half_od))
+            
+            mask[y_excl_min:y_excl_max+1, x_excl_min:x_excl_max+1] = 0.0
         
         # Vectorized exclusion for each existing building
         for (ex, ey) in self.buildings:
@@ -1159,6 +1219,18 @@ class BuildingLayoutEnv(gym.Env):
         # Plot 1: Occupancy grid with buildings
         ax1 = axes[0]
         ax1.imshow(self.occupancy_grid, origin='lower', cmap='Blues')
+        
+        # Draw scene obstacles (gray)
+        for obstacle in self.scene.obstacles:
+            rect = Rectangle(
+                (obstacle.x - obstacle.width/2, obstacle.y - obstacle.depth/2),
+                obstacle.width, obstacle.depth,
+                linewidth=2, edgecolor='gray', facecolor='lightgray', alpha=0.7
+            )
+            ax1.add_patch(rect)
+            ax1.plot(obstacle.x, obstacle.y, 'gs', markersize=4)
+        
+        # Draw buildings (red)
         for (bx, by) in self.buildings:
             rect = Rectangle(
                 (bx - BUILDING_WIDTH/2, by - BUILDING_DEPTH/2),
@@ -1167,7 +1239,7 @@ class BuildingLayoutEnv(gym.Env):
             )
             ax1.add_patch(rect)
             ax1.plot(bx, by, 'ro', markersize=5)
-        ax1.set_title(f'Building Layout ({len(self.buildings)} buildings)')
+        ax1.set_title(f'Building Layout ({len(self.buildings)} buildings, {len(self.scene.obstacles)} obstacles)')
         ax1.set_xlabel('X (East-West)')
         ax1.set_ylabel('Y (North-South)')
         

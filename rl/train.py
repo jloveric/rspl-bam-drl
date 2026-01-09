@@ -53,13 +53,14 @@ warnings.filterwarnings('ignore')
 class EnvFactory:
     """Picklable environment factory for SubprocVecEnv with multi-GPU support."""
     
-    def __init__(self, seed, use_mock=True, phase2=False, max_buildings=None, force_cpu=False, gpu_id=None):
+    def __init__(self, seed, use_mock=True, phase2=False, max_buildings=None, force_cpu=False, gpu_id=None, scene_path=None):
         self.seed = seed
         self.use_mock = use_mock
         self.phase2 = phase2
         self.max_buildings = max_buildings
         self.force_cpu = force_cpu
         self.gpu_id = gpu_id
+        self.scene_path = scene_path
     
     def __call__(self):
         """Create the environment - called in the worker process."""
@@ -88,6 +89,7 @@ class EnvFactory:
                 max_buildings=self.max_buildings,
                 remain_threshold=0.001,
                 force_cpu=self.force_cpu,
+                scene_path=self.scene_path,
             )
         else:
             env = EpisodeMonitorEnv(
@@ -95,6 +97,7 @@ class EnvFactory:
                 max_buildings=None,
                 remain_threshold=0.001,
                 force_cpu=self.force_cpu,
+                scene_path=self.scene_path,
             )
         env = ActionMasker(env, mask_fn)
         env = Monitor(env)
@@ -102,9 +105,9 @@ class EnvFactory:
         return env
 
 
-def make_env(seed, use_mock=True, phase2=False, max_buildings=None, force_cpu=False, gpu_id=None):
+def make_env(seed, use_mock=True, phase2=False, max_buildings=None, force_cpu=False, gpu_id=None, scene_path=None):
     """Create a wrapped environment factory."""
-    return EnvFactory(seed, use_mock, phase2, max_buildings, force_cpu, gpu_id)
+    return EnvFactory(seed, use_mock, phase2, max_buildings, force_cpu, gpu_id, scene_path)
 
 
 class TerminationCallback(BaseCallback):
@@ -133,13 +136,17 @@ class TerminationCallback(BaseCallback):
     """
     
     def __init__(self, save_dir="models", layouts_dir="layouts", save_freq=10000, tb_writer=None, verbose=1,
-                 output_dir=None, is_phase2=False, history_save_freq=500):
+                 output_dir=None, is_phase2=False, history_save_freq=500, scene_path=None):
         super().__init__(verbose)
         self.save_dir = save_dir
         self.layouts_dir = layouts_dir
         self.save_freq = save_freq
         self.last_saved_best = 0
         self.tb_writer = tb_writer
+        
+        # Scene configuration for obstacle rendering
+        self.scene_path = scene_path
+        self._cached_obstacles = None  # Loaded on first use
         
         # For incremental episode history saving
         self.output_dir = output_dir
@@ -510,10 +517,13 @@ class TerminationCallback(BaseCallback):
             from utils.visualize import visualize_layout_with_quality
             from envs.sunlight_wrapper import SunlightSimulator
             
+            # Get obstacles for rendering (cached)
+            obstacles = self._get_scene_obstacles()
+            
             # Compute quality metrics for the actual layout
             # Use a temporary simulator to get sunlight data
             # Force CPU to avoid GPU memory conflicts with training
-            simulator = SunlightSimulator(force_cpu=True)
+            simulator = SunlightSimulator(force_cpu=True, obstacles=obstacles)
             
             # Get sunlight grid for visualization
             sunlight_grid = None
@@ -560,6 +570,7 @@ class TerminationCallback(BaseCallback):
                 buildings=buildings,
                 quality_details=details,
                 sunlight_map=sunlight_grid,
+                obstacles=obstacles,
                 save_path=save_path,
                 title=f'NEW BEST: {len(buildings)} buildings (Episode {episode})',
                 show=False,
@@ -568,6 +579,24 @@ class TerminationCallback(BaseCallback):
             
         except Exception as e:
             print(f"  ⚠️ Failed to render layout: {e}")
+    
+    def _get_scene_obstacles(self):
+        """Load and cache obstacles from scene file."""
+        if self._cached_obstacles is not None:
+            return self._cached_obstacles
+        
+        if self.scene_path:
+            try:
+                from utils.scene_loader import load_scene
+                scene = load_scene(self.scene_path)
+                self._cached_obstacles = scene.obstacles
+            except Exception as e:
+                print(f"  ⚠️ Could not load scene obstacles: {e}")
+                self._cached_obstacles = []
+        else:
+            self._cached_obstacles = []
+        
+        return self._cached_obstacles
     
     def _adapt_entropy(self):
         """Increase entropy when stuck at a plateau to encourage exploration."""
@@ -879,13 +908,17 @@ class Phase2TerminationCallback(BaseCallback):
     """
     
     def __init__(self, save_dir="models", layouts_dir="layouts", save_freq=10000, tb_writer=None, verbose=1,
-                 output_dir=None, is_phase2=True, history_save_freq=500):
+                 output_dir=None, is_phase2=True, history_save_freq=500, scene_path=None):
         super().__init__(verbose)
         self.save_dir = save_dir
         self.layouts_dir = layouts_dir
         self.save_freq = save_freq
         self.tb_writer = tb_writer
         self.last_saved_quality = 0.0
+        
+        # Scene configuration for obstacle rendering
+        self.scene_path = scene_path
+        self._cached_obstacles = None  # Loaded on first use
         
         # For incremental episode history saving
         self.output_dir = output_dir
@@ -1080,10 +1113,13 @@ class Phase2TerminationCallback(BaseCallback):
                 print(f"  ⚠️ No layout stored to render")
                 return
             
+            # Get obstacles for rendering (cached)
+            obstacles = self._get_scene_obstacles()
+            
             # Get sunlight grid for visualization
             sunlight_grid = None
             try:
-                simulator = SunlightSimulator(force_cpu=False)
+                simulator = SunlightSimulator(force_cpu=False, obstacles=obstacles)
                 sunlight_matrix = simulator.get_sunlight_matrix(buildings)
                 # Normalize to 0-1 (max 480 minutes from config)
                 sunlight_grid = np.clip(sunlight_matrix / 480.0, 0.0, 1.0)
@@ -1096,6 +1132,7 @@ class Phase2TerminationCallback(BaseCallback):
                 buildings=buildings,
                 quality_details=details,
                 sunlight_map=sunlight_grid,
+                obstacles=obstacles,
                 save_path=save_path,
                 title=f'NEW BEST: Quality={quality:.4f} ({len(buildings)} buildings, Episode {episode})',
                 show=False,
@@ -1104,6 +1141,24 @@ class Phase2TerminationCallback(BaseCallback):
             
         except Exception as e:
             print(f"  ⚠️ Failed to render layout: {e}")
+    
+    def _get_scene_obstacles(self):
+        """Load and cache obstacles from scene file."""
+        if self._cached_obstacles is not None:
+            return self._cached_obstacles
+        
+        if self.scene_path:
+            try:
+                from utils.scene_loader import load_scene
+                scene = load_scene(self.scene_path)
+                self._cached_obstacles = scene.obstacles
+            except Exception as e:
+                print(f"  ⚠️ Could not load scene obstacles: {e}")
+                self._cached_obstacles = []
+        else:
+            self._cached_obstacles = []
+        
+        return self._cached_obstacles
     
     def _on_training_end(self):
         """Save summary when training ends."""
@@ -1277,6 +1332,64 @@ _training_started = False  # Guard to prevent signal handling before training st
 _history_save_lock = threading.Lock()  # Lock for thread-safe history saving
 
 
+def _render_initial_scene(layouts_dir: str, scene_path: Optional[str], seed: int):
+    """
+    Render the initial scene (no buildings, just obstacles) at the start of training.
+    
+    Uses the same visualization style as visualize_layout_with_quality for consistency.
+    Includes real sunlight simulation to show obstacle shadows.
+    
+    Args:
+        layouts_dir: Directory to save the render
+        scene_path: Path to scene YAML file (None for empty scene)
+        seed: Random seed for environment
+    """
+    from utils.visualize import visualize_layout_with_quality
+    from envs.building_layout_env import BuildingLayoutEnv
+    from envs.sunlight_wrapper import SunlightSimulator
+    
+    # Load obstacles from scene
+    obstacles = []
+    if scene_path:
+        try:
+            from utils.scene_loader import load_scene
+            scene = load_scene(scene_path)
+            obstacles = scene.obstacles
+        except Exception:
+            pass
+    
+    # Run real sunlight simulation with obstacles (no buildings)
+    sunlight_grid = None
+    try:
+        simulator = SunlightSimulator(force_cpu=True, obstacles=obstacles)
+        sunlight_matrix = simulator.get_sunlight_matrix([])  # No buildings
+        sunlight_grid = np.clip(sunlight_matrix / 480.0, 0.0, 1.0)
+    except Exception as e:
+        print(f"  Warning: Could not compute initial sunlight: {e}")
+    
+    # Get scene name for title
+    scene_name = "empty"
+    if scene_path:
+        try:
+            from utils.scene_loader import load_scene
+            scene = load_scene(scene_path)
+            scene_name = scene.name
+        except Exception:
+            pass
+    
+    # Use the standard visualization function for consistency
+    save_path = os.path.join(layouts_dir, "initial_scene.png")
+    visualize_layout_with_quality(
+        buildings=[],  # No buildings
+        quality_details={'distribution_score': 1.0, 'sunlight_score': 1.0, 'combined_score': 1.0, 'num_buildings': 0},
+        sunlight_map=sunlight_grid,
+        obstacles=obstacles,
+        save_path=save_path,
+        title=f'Initial Scene: {scene_name} (0 buildings, {len(obstacles)} obstacles)',
+        show=False,
+    )
+
+
 def main():
     import argparse
     parser = argparse.ArgumentParser(description='Production PPO Training')
@@ -1323,6 +1436,8 @@ def main():
                         help='Path to model to load (for Phase 2 continuation)')
     parser.add_argument('--from-scratch', action='store_true',
                         help='Explicitly allow Phase 2 training from scratch without loading a model')
+    parser.add_argument('--scene', type=str, default=None,
+                        help='Path to scene YAML file (e.g., "scenes/center_fountain.yaml"). If not specified, uses empty scene.')
     args = parser.parse_args()
     
     # Validate Phase 2 arguments
@@ -1361,10 +1476,21 @@ def main():
         EpisodeMonitorEnv.reliability_window = args.reliability_window
         EpisodeMonitorEnv.reset_tracking()
     
-    # Create output directory
+    # Create output directory with scene name prefix
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     phase_name = "phase2" if is_phase2 else "phase1"
-    output_dir = f"results/{phase_name}_{timestamp}"
+    
+    # Extract scene name for output directory
+    # e.g., "scenes/scene2_center_barrier/scene.yaml" -> "scene2"
+    # e.g., "scenes/scene1_empty/scene.yaml" -> "scene1"
+    if args.scene:
+        scene_folder = Path(args.scene).parent.name  # e.g., "scene2_center_barrier"
+        # Extract short name (e.g., "scene2" from "scene2_center_barrier")
+        scene_short = scene_folder.split('_')[0] if '_' in scene_folder else scene_folder
+    else:
+        scene_short = "empty"
+    
+    output_dir = f"results/{scene_short}_{phase_name}_{timestamp}"
     model_dir = f"{output_dir}/models"
     tb_dir = f"{output_dir}/tensorboard"
     layouts_dir = f"{output_dir}/layouts"
@@ -1397,6 +1523,10 @@ def main():
     print(f"Output: {output_dir}")
     if args.load_model:
         print(f"Loading model: {args.load_model}")
+    if args.scene:
+        print(f"Scene: {args.scene}")
+    else:
+        print(f"Scene: (empty - no obstacles)")
     print("="*70 + "\n")
     
     # Create training environments with REAL sunlight simulation
@@ -1421,7 +1551,8 @@ def main():
             log_progress(f"Creating {args.n_envs} GPU-accelerated environments...")
             env_fns = [
                 make_env(args.seed + i, use_mock=False, phase2=is_phase2,
-                         max_buildings=args.max_buildings, force_cpu=False, gpu_id=None)
+                         max_buildings=args.max_buildings, force_cpu=False, gpu_id=None,
+                         scene_path=args.scene)
                 for i in range(args.n_envs)
             ]
             vec_env = DummyVecEnv(env_fns)
@@ -1446,7 +1577,8 @@ def main():
                 for _ in range(n_envs_this_gpu):
                     env_fns.append(
                         make_env(args.seed + env_idx, use_mock=False, phase2=is_phase2,
-                                 max_buildings=args.max_buildings, force_cpu=False, gpu_id=gpu_id)
+                                 max_buildings=args.max_buildings, force_cpu=False, gpu_id=gpu_id,
+                                 scene_path=args.scene)
                     )
                     env_idx += 1
             
@@ -1463,7 +1595,8 @@ def main():
                 # Fallback: single GPU DummyVecEnv
                 env_fns = [
                     make_env(args.seed + i, use_mock=False, phase2=is_phase2,
-                             max_buildings=args.max_buildings, force_cpu=False, gpu_id=None)
+                             max_buildings=args.max_buildings, force_cpu=False, gpu_id=None,
+                             scene_path=args.scene)
                     for i in range(args.n_envs)
                 ]
                 vec_env = DummyVecEnv(env_fns)
@@ -1474,7 +1607,8 @@ def main():
         print(f"Using SubprocVecEnv with {args.n_envs} parallel processes (CPU sunlight simulation)...")
         env_fns = [
             make_env(args.seed + i, use_mock=False, phase2=is_phase2,
-                     max_buildings=args.max_buildings, force_cpu=True)
+                     max_buildings=args.max_buildings, force_cpu=True,
+                     scene_path=args.scene)
             for i in range(args.n_envs)
         ]
         try:
@@ -1492,7 +1626,8 @@ def main():
         log_progress(f"Creating {args.n_envs} environment factories for single-process mode...")
         env_fns = [
             make_env(args.seed + i, use_mock=False, phase2=is_phase2,
-                     max_buildings=args.max_buildings, force_cpu=False)
+                     max_buildings=args.max_buildings, force_cpu=False,
+                     scene_path=args.scene)
             for i in range(args.n_envs)
         ]
         log_progress("Creating DummyVecEnv...")
@@ -1554,6 +1689,7 @@ def main():
             output_dir=output_dir,  # For incremental history saving
             is_phase2=True,
             history_save_freq=100,  # Save history every 100 episodes for Phase 2
+            scene_path=args.scene,  # For obstacle rendering
         )
         # Copy settings from environment class
         callback.patience = Phase2MonitorEnv.patience
@@ -1569,6 +1705,7 @@ def main():
             output_dir=output_dir,  # For incremental history saving
             is_phase2=False,
             history_save_freq=200,  # Save history every 200 episodes for Phase 1 (more frequent for reliability)
+            scene_path=args.scene,  # For obstacle rendering
         )
         # Set thresholds from args
         callback.reliability_window = args.reliability_window
@@ -1607,6 +1744,8 @@ def main():
         'max_episodes': args.max_episodes,
         'load_model': args.load_model,
         'from_scratch': args.from_scratch,
+        # Scene configuration
+        'scene': args.scene,
         # Derived/computed values
         'output_dir': output_dir,
         'phase': 2 if is_phase2 else 1,
@@ -1629,6 +1768,17 @@ def main():
     
     with open(f"{output_dir}/config.json", 'w') as f:
         json.dump(config, f, indent=2)
+    
+    # =========================================================================
+    # RENDER EMPTY SCENE AT START OF TRAINING
+    # This visualizes the scene obstacles without any buildings placed
+    # =========================================================================
+    print("Rendering initial scene (no buildings)...")
+    try:
+        _render_initial_scene(layouts_dir, args.scene, args.seed)
+        print(f"  Initial scene render saved to: {layouts_dir}/initial_scene.png\n")
+    except Exception as e:
+        print(f"  Warning: Could not render initial scene: {e}\n")
     
     print("Starting training...\n")
     if is_phase2:

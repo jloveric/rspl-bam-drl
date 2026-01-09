@@ -3,10 +3,15 @@ import torch
 import numpy as np
 import yaml
 import random
+import sys
 from pathlib import Path
-from typing import List, Tuple, Dict, Any, Optional
+from typing import List, Tuple, Dict, Any, Optional, TYPE_CHECKING
 import time
 import json
+
+# Type hint for Obstacle without circular import
+if TYPE_CHECKING:
+    from utils.scene_loader import Obstacle
 
 
 class SunlightAnalyzer:
@@ -140,6 +145,59 @@ class SunlightAnalyzer:
         
         return triangles, bbox
     
+    def create_obstacle_mesh(self, obstacle: 'Obstacle') -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        Create a mesh for a scene obstacle (similar to building mesh).
+        
+        Args:
+            obstacle: Obstacle object with x, y, width, depth, height attributes
+        
+        Returns:
+            Tuple of (triangles tensor, bounding box tensor)
+        """
+        base_x, base_y = float(obstacle.x), float(obstacle.y)
+        l2, w2 = obstacle.width / 2, obstacle.depth / 2
+        height = obstacle.height
+        
+        # 8 vertices for the box
+        vertices_base = torch.tensor([
+            [-l2, -w2, 0], [l2, -w2, 0], [l2, w2, 0], [-l2, w2, 0],
+            [-l2, -w2, height], [l2, -w2, height], [l2, w2, height], [-l2, w2, height]
+        ], dtype=self.dtype, device=self.device)
+        
+        # Translate to obstacle center
+        vertices = vertices_base + torch.tensor([base_x, base_y, 0], 
+                                               dtype=self.dtype, device=self.device)
+        
+        # Create triangles (6 faces, 12 triangles)
+        faces = [
+            # Bottom face
+            [0, 1, 2], [0, 2, 3],
+            # Top face
+            [4, 5, 6], [4, 6, 7],
+            # North face
+            [3, 2, 6], [3, 6, 7],
+            # South face
+            [0, 1, 5], [0, 5, 4],
+            # East face
+            [1, 2, 6], [1, 6, 5],
+            # West face
+            [0, 3, 7], [0, 7, 4],
+        ]
+        
+        triangles = torch.stack([vertices[i] for tri in faces for i in tri])
+        triangles = triangles.reshape(len(faces), 3, 3)
+        
+        # Compute bounding box
+        x_min = torch.min(vertices[:, 0]) - 1.0
+        x_max = torch.max(vertices[:, 0]) + 1.0
+        y_min = torch.min(vertices[:, 1]) - 1.0
+        y_max = torch.max(vertices[:, 1]) + 1.0
+        bbox = torch.tensor([x_min, x_max, y_min, y_max], 
+                           dtype=self.dtype, device=self.device)
+        
+        return triangles, bbox
+    
     def ray_triangle_intersect_batch(self, 
                                    ray_origin: torch.Tensor,  # (B, 3)
                                    ray_dir: torch.Tensor,     # (B, 3)
@@ -222,16 +280,50 @@ class SunlightAnalyzer:
         inside = (torch.abs(rel_x) <= l2 + 1e-6) & (torch.abs(rel_y) <= w2 + 1e-6)
         return inside
     
+    def is_point_inside_obstacle(self, points: torch.Tensor, 
+                                obstacle: 'Obstacle') -> torch.Tensor:
+        """
+        批量判断点是否在障碍物内部 (Check if points are inside obstacle)
+        
+        Args:
+            points: (N, 3) tensor of ground points
+            obstacle: Obstacle object with x, y, width, depth attributes
+        
+        Returns:
+            (N,) boolean tensor indicating which points are inside
+        """
+        base_x, base_y = float(obstacle.x), float(obstacle.y)
+        l2, w2 = obstacle.width / 2, obstacle.depth / 2
+        
+        # Calculate relative coordinates
+        rel_x = points[:, 0] - base_x
+        rel_y = points[:, 1] - base_y
+        
+        # Check if inside rectangle (obstacles don't rotate)
+        inside = (torch.abs(rel_x) <= l2 + 1e-6) & (torch.abs(rel_y) <= w2 + 1e-6)
+        return inside
+    
     def analyze(self, building_positions: List[Tuple[int, int]], 
                rotations: Optional[List[float]] = None,
+               obstacles: Optional[List['Obstacle']] = None,
                quiet: bool = False) -> List[int]:
         """
-        分析建筑群的日照影响
+        分析建筑群的日照影响 (Analyze sunlight impact of building group)
+        
+        Args:
+            building_positions: List of (x, y) building center coordinates
+            rotations: Optional list of rotation angles for each building
+            obstacles: Optional list of Obstacle objects that also cast shadows
+            quiet: If True, suppress progress output
+        
+        Returns:
+            List of visible ray counts for each ground point
         """
         num_buildings = len(building_positions)
+        num_obstacles = len(obstacles) if obstacles else 0
         num_points = self.ground_points.shape[0]
         
-        # 1. 检测被建筑覆盖的点
+        # 1. 检测被建筑覆盖的点 (Detect points covered by buildings)
         covered_mask = torch.zeros(num_points, dtype=torch.bool, device=self.device)
         
         for i, pos in enumerate(building_positions):
@@ -239,27 +331,41 @@ class SunlightAnalyzer:
             inside = self.is_point_inside_building(self.ground_points, pos, rotation)
             covered_mask = covered_mask | inside
         
+        # Also mark points covered by obstacles
+        if obstacles:
+            for obstacle in obstacles:
+                inside = self.is_point_inside_obstacle(self.ground_points, obstacle)
+                covered_mask = covered_mask | inside
+        
         if not quiet:
             covered_count = covered_mask.sum().item()
-            print(f"建筑数: {num_buildings}")
+            print(f"建筑数: {num_buildings}, 障碍物数: {num_obstacles}")
         
-        # 2. 创建所有建筑的三角形网格和包围盒
+        # 2. 创建所有建筑的三角形网格和包围盒 (Create all building and obstacle meshes)
         all_triangles = []
-        building_bboxes = []
+        all_bboxes = []
         
+        # Create building meshes
         for i, pos in enumerate(building_positions):
             rotation = rotations[i] if rotations else 0.0
             triangles, bbox = self.create_building_mesh(pos, rotation)
             all_triangles.append(triangles)
-            building_bboxes.append(bbox)
+            all_bboxes.append(bbox)
+        
+        # Create obstacle meshes (obstacles also cast shadows)
+        if obstacles:
+            for obstacle in obstacles:
+                triangles, bbox = self.create_obstacle_mesh(obstacle)
+                all_triangles.append(triangles)
+                all_bboxes.append(bbox)
         
         if all_triangles:
             all_triangles = torch.cat(all_triangles, dim=0)  # (T_total, 3, 3)
-            building_bboxes = torch.stack(building_bboxes)  # (B, 4)
+            all_bboxes = torch.stack(all_bboxes)  # (N, 4)
             num_triangles = all_triangles.shape[0]
         else:
             all_triangles = torch.empty((0, 3, 3), device=self.device, dtype=self.dtype)
-            building_bboxes = torch.empty((0, 4), device=self.device, dtype=self.dtype)
+            all_bboxes = torch.empty((0, 4), device=self.device, dtype=self.dtype)
             num_triangles = 0
         
         # 3. 准备计算结果

@@ -1,0 +1,9 @@
+# Scene 1: Empty Site
+# =============================================================================
+# Default baseline scene with no obstacles
+# =============================================================================
+
+name: "empty"
+description: "Empty 200x200m site with no obstacles - the default baseline scene"
+
+obstacles: []

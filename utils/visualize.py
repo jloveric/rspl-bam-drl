@@ -525,6 +525,7 @@ def visualize_layout_with_quality(
     buildings: List[Tuple[int, int]],
     quality_details: Dict[str, float],
     sunlight_map: Optional[np.ndarray] = None,
+    obstacles: Optional[List[Any]] = None,
     save_path: Optional[str] = None,
     title: Optional[str] = None,
     show: bool = False,
@@ -540,6 +541,7 @@ def visualize_layout_with_quality(
         buildings: List of (x, y) building center coordinates
         quality_details: Dictionary with quality scores (sunlight_score, distribution_score, combined_score)
         sunlight_map: Optional 2D array of sunlight duration values (200x200, normalized 0-1)
+        obstacles: Optional list of Obstacle objects to render (from scene)
         save_path: Path to save the figure
         title: Plot title
         show: Whether to display the plot
@@ -601,6 +603,32 @@ def visualize_layout_with_quality(
     # Plot quadrant divisions
     ax_main.axhline(y=SITE_HEIGHT/2, color='white', linestyle=':', alpha=0.3, linewidth=1)
     ax_main.axvline(x=SITE_WIDTH/2, color='white', linestyle=':', alpha=0.3, linewidth=1)
+    
+    # Plot obstacles (from scene) - render before buildings so buildings appear on top
+    if obstacles:
+        for obs in obstacles:
+            obs_x_min = obs.x - obs.width / 2
+            obs_y_min = obs.y - obs.depth / 2
+            
+            obstacle_rect = FancyBboxPatch(
+                (obs_x_min, obs_y_min), obs.width, obs.depth,
+                boxstyle="round,pad=0.02",
+                linewidth=2,
+                edgecolor='#404040',  # Dark gray edge
+                facecolor='#808080',  # Medium gray fill
+                alpha=0.9,
+            )
+            ax_main.add_patch(obstacle_rect)
+            
+            # Obstacle label
+            ax_main.annotate(
+                obs.name,
+                (obs.x, obs.y),
+                ha='center', va='center',
+                fontsize=8, fontweight='bold',
+                color='white',
+                bbox=dict(boxstyle='round,pad=0.15', facecolor='#404040', alpha=0.8),
+            )
     
     # Plot buildings
     if len(buildings) > 0:

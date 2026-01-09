@@ -9,12 +9,16 @@ import os
 import numpy as np
 import torch
 from pathlib import Path
-from typing import List, Tuple, Dict, Any, Optional
+from typing import List, Tuple, Dict, Any, Optional, TYPE_CHECKING
 
 # Add parent directory to path to import simulator module
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from simulator.sunlight_analysis import SunlightAnalyzer
+
+# Type hint for Obstacle without circular import
+if TYPE_CHECKING:
+    from utils.scene_loader import Obstacle
 
 
 # =============================================================================
@@ -38,13 +42,15 @@ class SunlightSimulator:
     for GPU-accelerated ray tracing to compute sunlight visibility.
     """
     
-    def __init__(self, config_path: Optional[str] = None, force_cpu: bool = False):
+    def __init__(self, config_path: Optional[str] = None, force_cpu: bool = False,
+                 obstacles: Optional[List['Obstacle']] = None):
         """
         Initialize the sunlight simulator wrapper.
         
         Args:
             config_path: Path to config.yaml. If None, uses default location.
             force_cpu: If True, force CPU computation (for worker processes)
+            obstacles: Optional list of scene obstacles that cast shadows
         """
         if config_path is None:
             # Default config path relative to simulator module
@@ -52,6 +58,7 @@ class SunlightSimulator:
             config_path = str(simulator_dir / "config.yaml")
         
         self.force_cpu = force_cpu
+        self.obstacles = obstacles or []  # Store obstacles for shadow casting
         
         # Change to simulator directory for relative path resolution
         original_cwd = os.getcwd()
@@ -80,6 +87,15 @@ class SunlightSimulator:
         self._cleanup_interval = 50  # Clear GPU cache every N simulations
         self._device = self.analyzer.device
         self._max_cache_size = 100  # Clear old cache entries when exceeded
+    
+    def set_obstacles(self, obstacles: List['Obstacle']) -> None:
+        """
+        Set or update the list of scene obstacles.
+        
+        Args:
+            obstacles: List of Obstacle objects that cast shadows
+        """
+        self.obstacles = obstacles
     
     def clear_cache(self) -> None:
         """
@@ -115,6 +131,9 @@ class SunlightSimulator:
         """
         Run sunlight simulation for the given building placements.
         
+        Includes scene obstacles (set via __init__ or set_obstacles) in shadow
+        calculations. Obstacles cast shadows but don't have sunlight requirements.
+        
         Args:
             building_centers: List of (x, y) tuples representing building center 
                             coordinates in meters. [0,0] is southwest corner.
@@ -131,8 +150,8 @@ class SunlightSimulator:
         # Convert numpy int64 to Python int
         coords = [(int(x), int(y)) for x, y in building_centers]
         
-        # Run the GPU-accelerated analysis
-        visible_counts = self.analyzer.analyze(coords, quiet=True)
+        # Run the GPU-accelerated analysis with obstacles
+        visible_counts = self.analyzer.analyze(coords, obstacles=self.obstacles, quiet=True)
         
         # Convert to duration
         time_values = self._visible_counts_to_duration(visible_counts)
@@ -364,16 +383,18 @@ class SunlightSimulator:
 
 
 # Convenience function for direct import
-def run_simulation(building_centers: List[Tuple[int, int]]) -> Dict[str, Any]:
+def run_simulation(building_centers: List[Tuple[int, int]], 
+                   obstacles: Optional[List['Obstacle']] = None) -> Dict[str, Any]:
     """
     Convenience function to run sunlight simulation.
     
     Args:
         building_centers: List of (x, y) building center coordinates
+        obstacles: Optional list of scene obstacles that cast shadows
     
     Returns:
         Simulation result dictionary
     """
-    simulator = SunlightSimulator()
+    simulator = SunlightSimulator(obstacles=obstacles)
     return simulator.run_simulation(building_centers)
 

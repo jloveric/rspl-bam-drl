@@ -1,0 +1,19 @@
+# Scene 2: Center Barrier
+# =============================================================================
+# Test scene with a 30x30m square barrier in the center of the site.
+# Used for validating:
+#   - Sunlight shadow casting by obstacles
+#   - Building placement mask correctly excludes barrier area
+#   - Training script scene loading
+# =============================================================================
+
+name: "center_barrier"
+description: "Test scene with 30x30m square barrier in center for validation"
+
+obstacles:
+  - name: "center_barrier"
+    x: 100          # Center of 200m site (E-W)
+    y: 100          # Center of 200m site (N-S)
+    width: 30       # 30m E-W dimension
+    depth: 30       # 30m N-S dimension
+    height: 20      # 20m tall (significant for shadow testing)
