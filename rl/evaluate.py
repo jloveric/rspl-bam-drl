@@ -116,6 +116,7 @@ def run_episode(
     model: MaskablePPO,
     deterministic: bool = True,
     render: bool = False,
+    obs_info: tuple = None,
 ) -> dict:
     """
     Run a single evaluation episode with action masking.
@@ -125,11 +126,16 @@ def run_episode(
         model: The trained MaskablePPO model
         deterministic: Whether to use deterministic policy
         render: Whether to render each step
+        obs_info: Optional (obs, info) tuple from a prior reset. If provided,
+                  skip reset to preserve seeded state from caller.
     
     Returns:
         Dictionary with episode statistics and building placements
     """
-    obs, info = env.reset()
+    if obs_info is not None:
+        obs, info = obs_info
+    else:
+        obs, info = env.reset()
     done = False
     
     total_reward = 0
@@ -233,14 +239,15 @@ def main():
     all_results = []
     
     for ep in range(args.episodes):
-        np.random.seed(args.seed + ep)
-        env.reset(seed=args.seed + ep)
+        # BUG FIX: Removed redundant np.random.seed() - env.reset(seed=...) handles seeding
+        obs_info = env.reset(seed=args.seed + ep)
         
         result = run_episode(
             env=env,
             model=model,
             deterministic=deterministic,
             render=args.render,
+            obs_info=obs_info,
         )
         
         all_results.append(result)

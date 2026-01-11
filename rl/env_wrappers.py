@@ -19,6 +19,12 @@ from envs.building_layout_env import (
     BUILDING_HEIGHT,
     SITE_WIDTH,
     SITE_HEIGHT,
+    VALID_X_MIN,
+    VALID_X_MAX,
+    VALID_Y_MIN,
+    VALID_Y_MAX,
+    MIN_SPACING_EW,
+    MIN_SPACING_NS,
 )
 
 
@@ -251,7 +257,7 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
         
         # Validate that each position has at least 2 elements
         try:
-        # Convert to list of tuples for consistent internal format
+            # Convert to list of tuples for consistent internal format
             validated_layout = []
             for pos in layout:
                 if pos is None:
@@ -378,16 +384,22 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
         Returns:
             (is_valid, failure_reason) tuple
         """
-        from envs.building_layout_env import (
-            VALID_X_MIN, VALID_X_MAX, VALID_Y_MIN, VALID_Y_MAX,
-            BUILDING_WIDTH, BUILDING_DEPTH, MIN_SPACING_EW, MIN_SPACING_NS
-        )
-        
         # 1. Boundary check
         if not (VALID_X_MIN <= x <= VALID_X_MAX and VALID_Y_MIN <= y <= VALID_Y_MAX):
             return False, 'out_of_bounds'
         
-        # 2 & 3. Check against existing buildings
+        # 2. Check against scene obstacles (CRITICAL: prevents collision with obstacles)
+        # BUG FIX: Safely handle case where scene might not be initialized after unpickling
+        scene_obstacles = getattr(self, 'scene', None)
+        if scene_obstacles is not None:
+            scene_obstacles = getattr(scene_obstacles, 'obstacles', [])
+        else:
+            scene_obstacles = []
+        for obstacle in scene_obstacles:
+            if obstacle.overlaps_building(x, y, BUILDING_WIDTH, BUILDING_DEPTH):
+                return False, 'obstacle_collision'
+        
+        # 3 & 4. Check against existing buildings
         for (ex, ey) in existing_buildings:
             dx = abs(x - ex)  # Center distance East-West
             dy = abs(y - ey)  # Center distance North-South
@@ -456,7 +468,8 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
             # =====================================================================
             n_ref = len(self._reference_layout)
             low = max(1, n_ref // 3)
-            high = max(low + 1, int(n_ref * 0.7))
+            # BUG FIX: Ensure high > low to prevent ValueError in np.random.integers
+            high = max(low + 1, int(n_ref * 0.7) + 1)
             n_start = self.np_random.integers(low, high)
             start_positions = self._reference_layout[:n_start]
             
@@ -503,6 +516,8 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
                         # Simulation failed - restore state and abort guided start
                         import sys
                         print(f"Warning: Simulation failed in guided start: {e}", file=sys.stderr)
+                        # Clean GPU memory BEFORE restoring state to prevent memory leaks
+                        self._cleanup_gpu_memory()
                         self._restore_state(original_state)
                         return None
             
@@ -538,6 +553,8 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
                     # Validation failed - restore state and abort guided start
                     import sys
                     print(f"Warning: Sunlight validation failed in guided start: {e}", file=sys.stderr)
+                    # Clean GPU memory BEFORE restoring state to prevent memory leaks
+                    self._cleanup_gpu_memory()
                     self._restore_state(original_state)
                     return None
             
@@ -595,6 +612,8 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
             import sys
             print(f"  Info: Guided exploration skipped ({type(e).__name__}: {e})", 
                   file=sys.stderr)
+            # Clean GPU memory BEFORE restoring state to prevent memory leaks
+            self._cleanup_gpu_memory()
             self._restore_state(original_state)
             return None
         except (RuntimeError, TypeError, AttributeError) as e:
@@ -607,8 +626,28 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
             print(f"  Warning: Guided exploration failed unexpectedly ({type(e).__name__}: {e})", 
                   file=sys.stderr)
             print(f"  Stack trace: {traceback.format_exc()}", file=sys.stderr)
+            # Clean GPU memory BEFORE restoring state to prevent memory leaks
+            self._cleanup_gpu_memory()
             self._restore_state(original_state)
             return None
+    
+    def _cleanup_gpu_memory(self):
+        """
+        Explicitly clean up GPU memory from failed operations.
+        
+        Call this BEFORE restoring state when an exception occurs during
+        guided exploration. This ensures that any intermediate GPU tensors
+        from failed simulations are properly freed.
+        """
+        try:
+            import torch
+            if torch.cuda.is_available():
+                # Clear any cached tensors
+                torch.cuda.empty_cache()
+                # Synchronize to ensure cleanup is complete before proceeding
+                torch.cuda.synchronize()
+        except Exception:
+            pass  # Best-effort cleanup
     
     def _restore_state(self, saved_state):
         """Restore environment state from saved snapshot, including RNG state."""
@@ -628,6 +667,8 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
         self._previous_valid_count = saved_state['_previous_valid_count']
         self._using_guided_start = False
         self._guided_start_positions = set()
+        # BUG FIX: Also restore _episode_buildings to maintain consistency
+        self._episode_buildings = len(saved_state['buildings'])
         
         # Restore RNG state for reproducibility
         rng_state = saved_state.get('_rng_state')
@@ -636,15 +677,6 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
                 self.np_random.bit_generator.state = rng_state
             except Exception:
                 pass  # RNG state restoration is best-effort
-        
-        # Clean up GPU memory from failed guided start simulations
-        # This prevents GPU memory leaks when guided start fails after running simulations
-        try:
-            import torch
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-        except Exception:
-            pass  # GPU cleanup is best-effort
     
     def _update_grids_for_buildings(self, buildings):
         """Update occupancy and height grids for given buildings."""
@@ -815,7 +847,11 @@ class Phase2MonitorEnv(BuildingLayoutEnv):
         """Phase 2 doesn't use guided exploration, but method needed for SubprocVecEnv compatibility."""
         # Phase 2 ignores reference layouts - it focuses on quality optimization
         # with a fixed building count, not on discovering new building counts
-        pass
+        # Log if called with non-empty layout to help debug potential misuse
+        if layout and len(layout) > 0:
+            import sys
+            print(f"  [Phase2] Note: Ignoring reference layout with {len(layout)} buildings "
+                  f"(Phase 2 focuses on quality, not discovery)", file=sys.stderr)
     
     def get_reference_layout(self) -> tuple:
         """Phase 2 doesn't use guided exploration, but method needed for consistency."""

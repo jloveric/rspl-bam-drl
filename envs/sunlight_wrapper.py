@@ -96,6 +96,8 @@ class SunlightSimulator:
             obstacles: List of Obstacle objects that cast shadows
         """
         self.obstacles = obstacles
+        # BUG FIX: Invalidate cache when obstacles change to prevent stale results
+        self.clear_cache()
     
     def clear_cache(self) -> None:
         """
@@ -361,7 +363,11 @@ class SunlightSimulator:
         time_values = result.get('time', [])
         
         if not time_values:
-            return np.full((SITE_HEIGHT, SITE_WIDTH), self.max_duration, dtype=np.float32)
+            # Consistent with _build_sunlight_grid in building_layout_env.py:
+            # Default to 0.0 (no sunlight) for unknown/error cases.
+            # This is the conservative approach - positions without simulation data
+            # are treated as having insufficient sunlight.
+            return np.zeros((SITE_HEIGHT, SITE_WIDTH), dtype=np.float32)
         
         # The grid is stored in row-major order (x varies fastest)
         # grid_size x grid_size points

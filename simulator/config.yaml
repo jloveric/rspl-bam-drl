@@ -13,11 +13,11 @@ rays:
   file: "ray_directions/beijing.npy"
   num_rays: 96
   
-# 建筑默认尺寸
+# 建筑默认尺寸 (Building default dimensions)
 building:
-  default_length: 30.0
-  default_width: 15.0
-  default_height: 54.0
+  default_width_ew: 30.0   # East-West dimension in meters (环境中的BUILDING_WIDTH)
+  default_depth_ns: 15.0   # North-South dimension in meters (环境中的BUILDING_DEPTH)
+  default_height: 54.0     # Vertical height in meters
   
 # 计算设置
 computation:

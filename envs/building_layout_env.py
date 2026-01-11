@@ -6,6 +6,7 @@ building layout optimization under sunlight and spacing constraints.
 """
 import gymnasium as gym
 from gymnasium import spaces
+import math
 import numpy as np
 import torch
 from pathlib import Path
@@ -497,8 +498,12 @@ class BuildingLayoutEnv(gym.Env):
         remain = current_valid_count / max(self.initial_valid_count, 1)
         remain = max(remain, 0.01)  # Avoid division by zero
         
-        # Compute penalty
-        penalty = -(self.alpha * (invalid_rate ** 2) + self.gamma_penalty / remain + self.epsilon)
+        # Cap the 1/remain term to prevent extreme penalties when remain is very small
+        # This prevents the penalty from dominating the reward signal
+        remain_penalty = min(self.gamma_penalty / remain, 10.0)
+        
+        # Compute penalty with capped term
+        penalty = -(self.alpha * (invalid_rate ** 2) + remain_penalty + self.epsilon)
         
         return penalty
     
@@ -671,11 +676,16 @@ class BuildingLayoutEnv(gym.Env):
                 x_idx = max(0, min(SITE_WIDTH - 1, bx + dx))
                 facade_sunlight.append(grid[south_y, x_idx])
             
-            # Use minimum sunlight along the facade (constraint-like)
-            min_facade_sunlight = min(facade_sunlight)
-            # Normalize to 0-1 based on max possible
-            normalized = min(1.0, min_facade_sunlight / max_possible_sunlight)
-            total_sunlight += normalized
+            # BUG FIX: Handle empty facade_sunlight list to avoid min() ValueError
+            if facade_sunlight:
+                # Use minimum sunlight along the facade (constraint-like)
+                min_facade_sunlight = min(facade_sunlight)
+                # Normalize to 0-1 based on max possible
+                normalized = min(1.0, min_facade_sunlight / max_possible_sunlight)
+                total_sunlight += normalized
+            else:
+                # Edge case: no valid facade samples, use default mid-value
+                total_sunlight += 0.5
         
         return total_sunlight / len(self.buildings)
     
@@ -1001,6 +1011,22 @@ class BuildingLayoutEnv(gym.Env):
             y_excl_max = min(VALID_Y_MAX, int(obstacle.y + half_bd + half_od))
             
             mask[y_excl_min:y_excl_max+1, x_excl_min:x_excl_max+1] = 0.0
+            
+            # If obstacle is tall enough to cast significant shadows, enforce N-S spacing
+            # on its north side (obstacles cast shadows to the north like buildings)
+            if obstacle.height >= BUILDING_HEIGHT * 0.5:
+                # E-W overlap zone: building centers that would have E-W projection overlap
+                x_overlap_min = max(VALID_X_MIN, int(obstacle.x - half_bw - half_ow + 1))
+                x_overlap_max = min(VALID_X_MAX, int(obstacle.x + half_bw + half_ow - 1))
+                
+                # N-S exclusion zone north of obstacle (scaled by obstacle height)
+                # spacing_ns = dy - (obstacle.depth/2 + building_depth/2) must be >= obstacle_spacing
+                obstacle_spacing = obstacle.height * SPACING_COEFFICIENT
+                # BUG FIX: Start exclusion zone just NORTH of obstacle (+ 1) not on its edge
+                y_excl_south = max(VALID_Y_MIN, int(obstacle.y + half_od) + 1)
+                y_excl_north = min(VALID_Y_MAX, int(obstacle.y + half_od + half_bd + obstacle_spacing))
+                
+                mask[y_excl_south:y_excl_north+1, x_overlap_min:x_overlap_max+1] = 0.0
         
         # Vectorized exclusion for each existing building
         for (ex, ey) in self.buildings:
@@ -1016,7 +1042,8 @@ class BuildingLayoutEnv(gym.Env):
             # Buildings side-by-side need MIN_SPACING_EW = 30m between edges
             # Edge spacing = center_distance - BUILDING_WIDTH, must be >= MIN_SPACING_EW
             # So center_distance must be >= BUILDING_WIDTH + MIN_SPACING_EW = 60m
-            min_ew_center_dist = BUILDING_WIDTH + MIN_SPACING_EW  # 60
+            # Use ceil() to ensure mask is conservative (excludes borderline cases)
+            min_ew_center_dist = int(math.ceil(BUILDING_WIDTH + MIN_SPACING_EW))  # 60
             x_ew_min = max(VALID_X_MIN, ex - min_ew_center_dist + 1)
             x_ew_max = min(VALID_X_MAX, ex + min_ew_center_dist - 1)
             # Only when N-S overlap (y within building depth range)
@@ -1028,8 +1055,8 @@ class BuildingLayoutEnv(gym.Env):
             # Buildings stacked need MIN_SPACING_NS = 64.8m between edges
             # spacing_ns = dy - BUILDING_DEPTH must be >= MIN_SPACING_NS
             # So dy must be >= BUILDING_DEPTH + MIN_SPACING_NS = 79.8m
-            # Invalid if dy <= 79 (integer), i.e., positions within 79 units of center
-            min_ns_center_dist_int = int(BUILDING_DEPTH + MIN_SPACING_NS)  # 79
+            # Use ceil() to ensure mask is conservative: excludes dy < 80 (was 79, missing 79.x cases)
+            min_ns_center_dist_int = int(math.ceil(BUILDING_DEPTH + MIN_SPACING_NS))  # 80
             y_ns_min = max(VALID_Y_MIN, ey - min_ns_center_dist_int)
             y_ns_max = min(VALID_Y_MAX, ey + min_ns_center_dist_int)
             # Only when E-W overlap (x within building width range)

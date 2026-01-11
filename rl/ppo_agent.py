@@ -100,11 +100,11 @@ class PeriodicEvalCallback(BaseCallback):
         """Run a deterministic evaluation episode and visualize results."""
         # Run a single evaluation episode
         obs = self.eval_env.reset()
-        done = False
         total_reward = 0.0
         steps = 0
         
-        while not done:
+        # BUG FIX: VecEnv returns arrays, properly handle done as array
+        while True:
             # Get action masks
             action_masks = get_action_masks(self.eval_env)
             
@@ -115,9 +115,13 @@ class PeriodicEvalCallback(BaseCallback):
                 action_masks=action_masks,
             )
             
-            obs, reward, done, info = self.eval_env.step(action)
-            total_reward += reward[0]
+            obs, reward, dones, info = self.eval_env.step(action)
+            total_reward += float(reward[0])
             steps += 1
+            
+            # Check if episode is done (extract scalar from VecEnv array)
+            if dones[0]:
+                break
         
         # Extract final state from the underlying environment
         # Navigate through wrappers: VecEnv -> Monitor -> ActionMasker -> BuildingLayoutEnv
@@ -625,12 +629,11 @@ class PPOAgent:
         
         for _ in range(n_episodes):
             obs = self.eval_env.reset()
-            done = False
             episode_reward = 0
             episode_length = 0
             sunlight_violations = 0
             
-            while not done:
+            while True:
                 # Get action masks from the vectorized environment
                 action_masks = get_action_masks(self.eval_env)
                 
@@ -640,8 +643,8 @@ class PPOAgent:
                     deterministic=deterministic,
                     action_masks=action_masks,
                 )
-                obs, reward, done, info = self.eval_env.step(action)
-                episode_reward += reward[0]
+                obs, reward, dones, info = self.eval_env.step(action)
+                episode_reward += float(reward[0])
                 episode_length += 1
                 
                 # Track sunlight violations
@@ -651,6 +654,10 @@ class PPOAgent:
                 
                 if render:
                     self.eval_env.render()
+                
+                # Check if episode is done (extract scalar from VecEnv array)
+                if dones[0]:
+                    break
             
             episode_rewards.append(episode_reward)
             episode_lengths.append(episode_length)

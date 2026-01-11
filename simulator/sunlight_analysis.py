@@ -43,9 +43,10 @@ class SunlightAnalyzer:
         self.sun_rays = self._load_ray_directions()
         self.num_rays = self.sun_rays.shape[0]
         
-        # 建筑默认尺寸
-        self.building_length = self.config['building']['default_length']
-        self.building_width = self.config['building']['default_width']
+        # 建筑默认尺寸 (Building default dimensions)
+        # Naming convention: width_ew = East-West, depth_ns = North-South
+        self.building_width_ew = self.config['building']['default_width_ew']
+        self.building_depth_ns = self.config['building']['default_depth_ns']
         self.building_height = self.config['building']['default_height']
         
         # 性能统计
@@ -92,13 +93,15 @@ class SunlightAnalyzer:
         返回: (三角形顶点, 包围盒)
         """
         base_x, base_y = float(base_center[0]), float(base_center[1])
-        l2, w2 = self.building_length / 2, self.building_width / 2
+        # half_ew = half width East-West, half_ns = half depth North-South
+        half_ew, half_ns = self.building_width_ew / 2, self.building_depth_ns / 2
         height = self.building_height
         
-        # 8个顶点
+        # 8个顶点 (8 vertices of the building box)
+        # X axis = East-West (half_ew), Y axis = North-South (half_ns)
         vertices_base = torch.tensor([
-            [-l2, -w2, 0], [l2, -w2, 0], [l2, w2, 0], [-l2, w2, 0],
-            [-l2, -w2, height], [l2, -w2, height], [l2, w2, height], [-l2, w2, height]
+            [-half_ew, -half_ns, 0], [half_ew, -half_ns, 0], [half_ew, half_ns, 0], [-half_ew, half_ns, 0],
+            [-half_ew, -half_ns, height], [half_ew, -half_ns, height], [half_ew, half_ns, height], [-half_ew, half_ns, height]
         ], dtype=self.dtype, device=self.device)
         
         # 应用旋转
@@ -262,7 +265,7 @@ class SunlightAnalyzer:
         """
         N = points.shape[0]
         base_x, base_y = float(building_center[0]), float(building_center[1])
-        l2, w2 = self.building_length / 2, self.building_width / 2
+        half_ew, half_ns = self.building_width_ew / 2, self.building_depth_ns / 2
         
         # 计算相对于建筑中心的坐标
         rel_x = points[:, 0] - base_x
@@ -276,8 +279,8 @@ class SunlightAnalyzer:
             y_rot = rel_x * sin_r + rel_y * cos_r
             rel_x, rel_y = x_rot, y_rot
         
-        # 检查是否在矩形内
-        inside = (torch.abs(rel_x) <= l2 + 1e-6) & (torch.abs(rel_y) <= w2 + 1e-6)
+        # 检查是否在矩形内 (X = E-W, Y = N-S)
+        inside = (torch.abs(rel_x) <= half_ew + 1e-6) & (torch.abs(rel_y) <= half_ns + 1e-6)
         return inside
     
     def is_point_inside_obstacle(self, points: torch.Tensor, 
@@ -437,9 +440,17 @@ class SunlightAnalyzer:
         
         return visible_counts_list
     
-    def benchmark(self, num_runs: int = 100) -> Dict[str, float]:
-        """性能基准测试"""
+    def benchmark(self, num_runs: int = 100, seed: int = 42) -> Dict[str, float]:
+        """性能基准测试
+        
+        Args:
+            num_runs: Number of benchmark iterations
+            seed: Random seed for reproducibility
+        """
         print(f"\n性能基准测试 ({num_runs}次运行)...")
+        
+        # BUG FIX: Seed random for reproducible benchmarks
+        random.seed(seed)
         
         min_b = self.config['rl']['min_buildings']
         max_b = self.config['rl']['max_buildings']

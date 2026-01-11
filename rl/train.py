@@ -22,6 +22,7 @@ import time
 import json
 import signal
 import numpy as np
+from collections import deque
 from pathlib import Path
 from datetime import datetime
 from typing import Optional, List, Dict, Any
@@ -147,6 +148,7 @@ class TerminationCallback(BaseCallback):
         # Scene configuration for obstacle rendering
         self.scene_path = scene_path
         self._cached_obstacles = None  # Loaded on first use
+        self._render_simulator = None  # Cached simulator for rendering (to avoid repeated instantiation)
         
         # For incremental episode history saving
         self.output_dir = output_dir
@@ -159,8 +161,9 @@ class TerminationCallback(BaseCallback):
         self.best_buildings = 0
         self.best_layout = []  # Store actual building positions of best layout
         self.curriculum_target = 1
-        self.recent_building_counts = []
-        self.episode_history = []
+        # Use deque with maxlen for automatic memory management (no manual trimming needed)
+        self.recent_building_counts = deque(maxlen=200)
+        self.episode_history = deque(maxlen=2000)
         self.termination_triggered = False
         
         # Thresholds (will be set from args)
@@ -243,9 +246,7 @@ class TerminationCallback(BaseCallback):
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
             
-            # Also trim episode history to prevent memory growth
-            if len(self.episode_history) > 2000:
-                self.episode_history = self.episode_history[-1500:]
+            # Note: episode_history now uses deque(maxlen=2000) for automatic trimming
             
             # Aggressively cleanup successful_layouts - keep only recent and useful
             if self.best_buildings > 2:
@@ -335,11 +336,18 @@ class TerminationCallback(BaseCallback):
         # For DummyVecEnv, class variables are shared across all environments
         # in the same process, so explicit sync is not strictly necessary.
         # We still update the class variable directly for consistency.
+        # 
+        # NOTE ON ATOMICITY: Setting class variables and calling env_method are
+        # not atomic operations. However, for DummyVecEnv this is acceptable because:
+        # 1. All environments run sequentially in the same thread
+        # 2. No environment step can occur between these two operations
+        # 3. Both class and instance variables are updated before any env interaction
         if self._is_dummy_vec_env:
             # Update class variable directly (all DummyVecEnv workers will see this)
             EpisodeMonitorEnv.curriculum_target = self.curriculum_target
             EpisodeMonitorEnv.best_buildings = self.best_buildings
             # Also sync instance variables for environments that use them
+            # This ensures consistency even if some code paths use instance variables
             try:
                 vec_env.env_method(
                     'sync_curriculum_state',
@@ -347,7 +355,7 @@ class TerminationCallback(BaseCallback):
                     self.best_buildings
                 )
             except Exception:
-                pass  # Non-critical for DummyVecEnv
+                pass  # Non-critical for DummyVecEnv - class variables are already set
             self._sync_success_count += 1
             return True
         
@@ -363,19 +371,20 @@ class TerminationCallback(BaseCallback):
                     self.best_buildings
                 )
                 
-                # VERIFICATION: Read back values from first worker to confirm sync
+                # VERIFICATION: Read back values from ALL workers to confirm sync
                 if verify:
                     try:
                         synced_values = vec_env.env_method('get_synced_curriculum_state')
                         if synced_values and len(synced_values) > 0:
-                            first_worker = synced_values[0]
-                            if first_worker is not None:
-                                synced_target, synced_best = first_worker
-                                if synced_target != self.curriculum_target or synced_best != self.best_buildings:
-                                    raise ValueError(
-                                        f"Sync verification failed: expected ({self.curriculum_target}, {self.best_buildings}), "
-                                        f"got ({synced_target}, {synced_best})"
-                                    )
+                            for worker_idx, worker_state in enumerate(synced_values):
+                                if worker_state is not None:
+                                    synced_target, synced_best = worker_state
+                                    if synced_target != self.curriculum_target or synced_best != self.best_buildings:
+                                        raise ValueError(
+                                            f"Sync verification failed on worker {worker_idx}: "
+                                            f"expected ({self.curriculum_target}, {self.best_buildings}), "
+                                            f"got ({synced_target}, {synced_best})"
+                                        )
                     except AttributeError:
                         # Method doesn't exist - skip verification (old env version)
                         pass
@@ -515,15 +524,13 @@ class TerminationCallback(BaseCallback):
         # Then try visualization (which has more failure modes)
         try:
             from utils.visualize import visualize_layout_with_quality
-            from envs.sunlight_wrapper import SunlightSimulator
             
             # Get obstacles for rendering (cached)
             obstacles = self._get_scene_obstacles()
             
-            # Compute quality metrics for the actual layout
-            # Use a temporary simulator to get sunlight data
+            # Use cached simulator to get sunlight data (avoids repeated instantiation)
             # Force CPU to avoid GPU memory conflicts with training
-            simulator = SunlightSimulator(force_cpu=True, obstacles=obstacles)
+            simulator = self._get_render_simulator(obstacles)
             
             # Get sunlight grid for visualization
             sunlight_grid = None
@@ -598,6 +605,25 @@ class TerminationCallback(BaseCallback):
         
         return self._cached_obstacles
     
+    def _get_render_simulator(self, obstacles):
+        """
+        Get or create a cached simulator for rendering.
+        
+        Avoids creating a new SunlightSimulator instance each time
+        _render_best_layout is called, which saves time loading
+        ray directions and GPU initialization.
+        """
+        # Check if we need to create or recreate the simulator
+        if self._render_simulator is None:
+            from envs.sunlight_wrapper import SunlightSimulator
+            self._render_simulator = SunlightSimulator(force_cpu=True, obstacles=obstacles)
+        elif obstacles != self._cached_obstacles:
+            # Obstacles changed - recreate simulator with new obstacles
+            from envs.sunlight_wrapper import SunlightSimulator
+            self._render_simulator = SunlightSimulator(force_cpu=True, obstacles=obstacles)
+        
+        return self._render_simulator
+    
     def _adapt_entropy(self):
         """Increase entropy when stuck at a plateau to encourage exploration."""
         if self.episodes_since_improvement > self.entropy_boost_threshold:
@@ -664,10 +690,8 @@ class TerminationCallback(BaseCallback):
         self.total_episodes += 1
         self.episodes_since_curriculum_advance += 1
         
-        # Update rolling building counts
+        # Update rolling building counts (deque handles maxlen automatically)
         self.recent_building_counts.append(num_buildings)
-        if len(self.recent_building_counts) > self.reliability_window:
-            self.recent_building_counts.pop(0)
         
         # Track successes at current curriculum target
         if num_buildings >= self.curriculum_target:
@@ -724,9 +748,7 @@ class TerminationCallback(BaseCallback):
             'buildings': num_buildings,
             'curriculum_target': self.curriculum_target,
         })
-        # Limit episode history to last 2000 entries to prevent memory growth
-        if len(self.episode_history) > 2000:
-            self.episode_history = self.episode_history[-1500:]
+        # Note: episode_history now uses deque(maxlen=2000) for automatic trimming
         
         # Calculate success rates
         curriculum_success_pct = 0.0
@@ -919,6 +941,7 @@ class Phase2TerminationCallback(BaseCallback):
         # Scene configuration for obstacle rendering
         self.scene_path = scene_path
         self._cached_obstacles = None  # Loaded on first use
+        self._render_simulator = None  # Cached simulator for rendering
         
         # For incremental episode history saving
         self.output_dir = output_dir
@@ -1104,7 +1127,6 @@ class Phase2TerminationCallback(BaseCallback):
         """Render and save the best layout discovered."""
         try:
             from utils.visualize import visualize_layout_with_quality
-            from envs.sunlight_wrapper import SunlightSimulator
             
             buildings = self.best_layout
             details = self.best_quality_details
@@ -1116,10 +1138,10 @@ class Phase2TerminationCallback(BaseCallback):
             # Get obstacles for rendering (cached)
             obstacles = self._get_scene_obstacles()
             
-            # Get sunlight grid for visualization
+            # Get sunlight grid for visualization using cached simulator
             sunlight_grid = None
             try:
-                simulator = SunlightSimulator(force_cpu=False, obstacles=obstacles)
+                simulator = self._get_render_simulator(obstacles)
                 sunlight_matrix = simulator.get_sunlight_matrix(buildings)
                 # Normalize to 0-1 (max 480 minutes from config)
                 sunlight_grid = np.clip(sunlight_matrix / 480.0, 0.0, 1.0)
@@ -1141,6 +1163,25 @@ class Phase2TerminationCallback(BaseCallback):
             
         except Exception as e:
             print(f"  ⚠️ Failed to render layout: {e}")
+    
+    def _get_render_simulator(self, obstacles):
+        """
+        Get or create a cached simulator for rendering.
+        
+        Avoids creating a new SunlightSimulator instance each time
+        _render_best_layout is called, which saves time loading
+        ray directions and GPU initialization.
+        """
+        # Check if we need to create or recreate the simulator
+        if self._render_simulator is None:
+            from envs.sunlight_wrapper import SunlightSimulator
+            self._render_simulator = SunlightSimulator(force_cpu=True, obstacles=obstacles)
+        elif obstacles != self._cached_obstacles:
+            # Obstacles changed - recreate simulator with new obstacles
+            from envs.sunlight_wrapper import SunlightSimulator
+            self._render_simulator = SunlightSimulator(force_cpu=True, obstacles=obstacles)
+        
+        return self._render_simulator
     
     def _get_scene_obstacles(self):
         """Load and cache obstacles from scene file."""
@@ -1246,9 +1287,13 @@ def save_episode_history(output_dir: str, callback, is_phase2: bool, model=None,
                     **common_data,
                 }
             else:
-                # Keep more history entries and note if truncated
-                history_entries = callback.episode_history[-2000:] if callback.episode_history else []
-                total_history = len(callback.episode_history) if callback.episode_history else 0
+                # episode_history is a deque(maxlen=2000), so it auto-truncates
+                # Convert to list for JSON serialization
+                history_entries = list(callback.episode_history) if callback.episode_history else []
+                # Check if history was truncated by comparing total episodes vs saved entries
+                # The deque maxlen is 2000, so if total_episodes > 2000, some history was lost
+                history_maxlen = 2000  # Matches deque maxlen in TerminationCallback.__init__
+                is_truncated = callback.total_episodes > history_maxlen
                 
                 history_data = {
                     'phase': 1,
@@ -1260,8 +1305,8 @@ def save_episode_history(output_dir: str, callback, is_phase2: bool, model=None,
                     'curriculum_target': int(callback.curriculum_target),
                     'termination_triggered': callback.termination_triggered,
                     'history': history_entries,
-                    'history_truncated': total_history > len(history_entries),
-                    'total_history_entries': total_history,
+                    'history_truncated': is_truncated,
+                    'total_history_entries': len(history_entries),
                     **common_data,
                 }
             
@@ -1390,6 +1435,138 @@ def _render_initial_scene(layouts_dir: str, scene_path: Optional[str], seed: int
     )
 
 
+def evaluate_pretrained_model(
+    model_path: str,
+    scene_path: Optional[str],
+    n_episodes: int = 20,
+    reliability_threshold: float = 0.7,
+    seed: int = 42,
+) -> int:
+    """
+    Evaluate a pre-trained model on a target scene to determine the initial curriculum target.
+    
+    This function is used for transfer learning to skip curriculum levels that the
+    model has already mastered, enabling faster adaptation to new scenes.
+    
+    Args:
+        model_path: Path to the pre-trained model (.zip file)
+        scene_path: Path to the target scene YAML file
+        n_episodes: Number of evaluation episodes to run
+        reliability_threshold: Success rate threshold to consider a building count reliable (default: 0.7 = 70%)
+        seed: Random seed for reproducibility
+    
+    Returns:
+        Initial curriculum target (highest building count achieved with >= reliability_threshold success rate)
+    """
+    from sb3_contrib import MaskablePPO
+    from sb3_contrib.common.wrappers import ActionMasker
+    from envs.building_layout_env import BuildingLayoutEnv
+    
+    print("\n" + "=" * 70)
+    print("TRANSFER LEARNING - Pre-Evaluation")
+    print("=" * 70)
+    print(f"Model: {model_path}")
+    print(f"Target scene: {scene_path or '(empty scene)'}")
+    print(f"Evaluation episodes: {n_episodes}")
+    print(f"Reliability threshold: {reliability_threshold * 100:.0f}%")
+    print("-" * 70)
+    
+    # Load model (without environment - we'll create our own)
+    model = MaskablePPO.load(model_path)
+    
+    def mask_fn(env):
+        return env.get_action_mask()
+    
+    # Track building counts per episode
+    building_counts = []
+    
+    print(f"\nRunning {n_episodes} evaluation episodes...")
+    
+    for ep in range(n_episodes):
+        # Create fresh environment for each episode
+        env = BuildingLayoutEnv(
+            max_buildings=None,  # No limit during evaluation
+            use_mock_simulation=False,  # Use real simulation
+            render_mode=None,
+            scene_path=scene_path,
+        )
+        env = ActionMasker(env, mask_fn)
+        
+        obs, info = env.reset(seed=seed + ep)
+        done = False
+        
+        while not done:
+            # Get action mask
+            base_env = env
+            while hasattr(base_env, 'env'):
+                base_env = base_env.env
+            action_masks = base_env.get_action_mask()
+            
+            # Check if any valid actions remain
+            if not np.any(action_masks):
+                break
+            
+            # Predict action with masking
+            action, _ = model.predict(obs, deterministic=True, action_masks=action_masks)
+            obs, reward, terminated, truncated, info = env.step(action)
+            done = terminated or truncated
+        
+        # Get final building count
+        base_env = env
+        while hasattr(base_env, 'env'):
+            base_env = base_env.env
+        num_buildings = len(base_env.buildings)
+        building_counts.append(num_buildings)
+        
+        print(f"  Episode {ep + 1:3d}/{n_episodes}: {num_buildings} buildings")
+        
+        env.close()
+    
+    # Compute statistics
+    building_counts = np.array(building_counts)
+    mean_buildings = np.mean(building_counts)
+    max_buildings = np.max(building_counts)
+    min_buildings = np.min(building_counts)
+    
+    # Find the highest building count where success rate >= reliability_threshold
+    # "Success" at count N means achieving >= N buildings
+    initial_curriculum = 1  # Minimum
+    
+    for target in range(1, int(max_buildings) + 1):
+        success_count = np.sum(building_counts >= target)
+        success_rate = success_count / n_episodes
+        
+        if success_rate >= reliability_threshold:
+            initial_curriculum = target
+        else:
+            break  # Stop at first failure - curriculum is sequential
+    
+    # Print results
+    print("\n" + "-" * 70)
+    print("Pre-evaluation results:")
+    print(f"  Mean buildings: {mean_buildings:.1f}")
+    print(f"  Min buildings: {min_buildings}")
+    print(f"  Max buildings: {max_buildings}")
+    print(f"  Building count distribution: {dict(zip(*np.unique(building_counts, return_counts=True)))}")
+    print()
+    
+    # Show success rates for each level
+    print("  Success rates by target:")
+    for target in range(1, int(max_buildings) + 2):
+        success_count = np.sum(building_counts >= target)
+        success_rate = success_count / n_episodes
+        marker = " ✓" if success_rate >= reliability_threshold else ""
+        print(f"    Target {target:2d}: {success_rate * 100:5.1f}% ({success_count}/{n_episodes}){marker}")
+        if success_rate == 0:
+            break
+    
+    print()
+    print(f"Initial curriculum target set to: {initial_curriculum}")
+    print("=" * 70 + "\n")
+    
+    return initial_curriculum
+
+
 def main():
     import argparse
     parser = argparse.ArgumentParser(description='Production PPO Training')
@@ -1438,6 +1615,13 @@ def main():
                         help='Explicitly allow Phase 2 training from scratch without loading a model')
     parser.add_argument('--scene', type=str, default=None,
                         help='Path to scene YAML file (e.g., "scenes/center_fountain.yaml"). If not specified, uses empty scene.')
+    # Transfer learning parameters
+    parser.add_argument('--initial-curriculum', type=int, default=None,
+                        help='Override initial curriculum target for transfer learning (default: auto-detect via pre-evaluation)')
+    parser.add_argument('--pre-eval-episodes', type=int, default=20,
+                        help='Number of episodes for pre-evaluation when using transfer learning (default: 20)')
+    parser.add_argument('--skip-pre-eval', action='store_true',
+                        help='Skip pre-evaluation and start curriculum from 1 even when loading a model')
     args = parser.parse_args()
     
     # Validate Phase 2 arguments
@@ -1523,6 +1707,13 @@ def main():
     print(f"Output: {output_dir}")
     if args.load_model:
         print(f"Loading model: {args.load_model}")
+        if not is_phase2:
+            if args.initial_curriculum is not None:
+                print(f"Initial curriculum: {args.initial_curriculum} (manual override)")
+            elif args.skip_pre_eval:
+                print(f"Initial curriculum: 1 (pre-eval skipped)")
+            else:
+                print(f"Initial curriculum: (auto-detect via pre-evaluation)")
     if args.scene:
         print(f"Scene: {args.scene}")
     else:
@@ -1649,12 +1840,39 @@ def main():
     
     # Create or load model
     log_progress("Creating/loading model...")
+    initial_curriculum = 1  # Default starting point
+    is_transfer_learning = False
+    
     if args.load_model and os.path.exists(args.load_model):
         log_progress(f"Loading model from {args.load_model}...")
         model = MaskablePPO.load(args.load_model, env=vec_env)
         # Update learning rate if specified
         model.learning_rate = args.lr
         log_progress("Model loaded successfully")
+        
+        # Transfer learning: determine initial curriculum target
+        if not is_phase2:  # Only for Phase 1 training
+            is_transfer_learning = True
+            
+            if args.initial_curriculum is not None:
+                # Manual override provided
+                initial_curriculum = args.initial_curriculum
+                print(f"\nUsing manual initial curriculum target: {initial_curriculum}")
+            elif args.skip_pre_eval:
+                # Skip pre-evaluation, start from 1
+                initial_curriculum = 1
+                print(f"\nSkipping pre-evaluation, starting curriculum from: {initial_curriculum}")
+            else:
+                # Auto-detect via pre-evaluation
+                log_progress("Running pre-evaluation for transfer learning...")
+                initial_curriculum = evaluate_pretrained_model(
+                    model_path=args.load_model,
+                    scene_path=args.scene,
+                    n_episodes=args.pre_eval_episodes,
+                    reliability_threshold=args.curriculum_threshold,  # Use same threshold as curriculum
+                    seed=args.seed,
+                )
+                log_progress(f"Pre-evaluation complete. Initial curriculum: {initial_curriculum}")
     else:
         log_progress("Creating new MaskablePPO model...")
         model = MaskablePPO(
@@ -1676,6 +1894,12 @@ def main():
             policy_kwargs={'normalize_images': False}  # Observations already normalized [0,1]
         )
         log_progress("MaskablePPO model created successfully")
+    
+    # Set initial curriculum target for Phase 1 transfer learning
+    if not is_phase2 and initial_curriculum > 1:
+        log_progress(f"Setting initial curriculum target to {initial_curriculum}")
+        EpisodeMonitorEnv.curriculum_target = initial_curriculum
+        EpisodeMonitorEnv.best_buildings = initial_curriculum - 1  # Best achieved is one less than target
     
     log_progress("Creating training callback...")
     # Create callback with output_dir for incremental history saving
@@ -1716,6 +1940,11 @@ def main():
         # Set stagnation parameters (for curriculum rollback, NOT termination)
         callback.curriculum_stagnation_threshold = args.stagnation_threshold
         callback.curriculum_grace_period = args.stagnation_grace
+        
+        # Set initial curriculum for transfer learning
+        if initial_curriculum > 1:
+            callback.curriculum_target = initial_curriculum
+            callback.best_buildings = initial_curriculum - 1
     
     # Save config with comprehensive metadata INCLUDING ALL DEFAULTS
     # This ensures reproducibility even when defaults change between versions
@@ -1746,6 +1975,12 @@ def main():
         'from_scratch': args.from_scratch,
         # Scene configuration
         'scene': args.scene,
+        # Transfer learning parameters
+        'initial_curriculum': args.initial_curriculum,
+        'pre_eval_episodes': args.pre_eval_episodes,
+        'skip_pre_eval': args.skip_pre_eval,
+        'is_transfer_learning': is_transfer_learning,
+        'initial_curriculum_used': initial_curriculum,
         # Derived/computed values
         'output_dir': output_dir,
         'phase': 2 if is_phase2 else 1,
@@ -2066,6 +2301,7 @@ def main():
             max_buildings=max_b,
             use_mock=False,  # Use real simulation for final layouts
             seed=args.seed,
+            scene_path=args.scene,
         )
         print(f"Layout diagrams saved to: {layouts_dir}")
     else:

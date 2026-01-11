@@ -39,7 +39,7 @@ def test_simulator():
         print(f"  - Grid size: {analyzer.grid_size}x{analyzer.grid_size}")
         print(f"  - Number of rays: {analyzer.num_rays}")
         print(f"  - Device: {analyzer.device}")
-        print(f"  - Building dimensions: {analyzer.building_length}x{analyzer.building_width}x{analyzer.building_height}m")
+        print(f"  - Building dimensions: {analyzer.building_width_ew}x{analyzer.building_depth_ns}x{analyzer.building_height}m (WxDxH)")
         
         # Test with no buildings
         print("\nTesting simulation with no buildings...")

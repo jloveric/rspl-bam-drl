@@ -228,9 +228,11 @@ def visualize_episode(
     # Add summary text
     valid_count = sum(valid)
     invalid_count = len(valid) - valid_count
+    # BUG FIX: Guard against division by zero when placement history is empty
+    success_rate = (valid_count / len(valid) * 100) if len(valid) > 0 else 0.0
     ax2.text(
         0.95, 0.95,
-        f'Valid: {valid_count}\nInvalid: {invalid_count}\nSuccess rate: {valid_count/len(valid)*100:.1f}%',
+        f'Valid: {valid_count}\nInvalid: {invalid_count}\nSuccess rate: {success_rate:.1f}%',
         transform=ax2.transAxes,
         verticalalignment='top',
         horizontalalignment='right',
@@ -768,6 +770,7 @@ def generate_final_layouts(
     max_buildings: Optional[int] = None,
     use_mock: bool = True,
     seed: int = 42,
+    scene_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Generate and save multiple layout diagrams from a trained model.
@@ -782,6 +785,7 @@ def generate_final_layouts(
         max_buildings: Maximum buildings per layout (None = no limit)
         use_mock: Whether to use mock simulation
         seed: Random seed for reproducibility
+        scene_path: Path to scene YAML file with obstacles (None = empty scene)
     
     Returns:
         Dictionary with summary statistics and best layout info
@@ -824,6 +828,14 @@ def generate_final_layouts(
     best_layout = []
     best_details = {}
     best_sunlight_grid = None
+    obstacles = None  # Will be loaded from first environment
+    
+    # Load scene for obstacle information
+    from utils.scene_loader import load_scene, Scene
+    if scene_path is not None:
+        scene = load_scene(scene_path)
+    else:
+        scene = Scene.empty()
     
     for ep in range(n_layouts):
         # Create fresh environment for each episode
@@ -832,12 +844,17 @@ def generate_final_layouts(
             max_buildings=max_buildings,
             remain_threshold=0.001,
             render_mode='rgb_array',
+            scene_path=scene_path,
         )
         env = ActionMasker(env, mask_fn)
         
         obs, info = env.reset(seed=seed + ep)
         done = False
         step_count = 0
+        
+        # Get obstacles from the scene (only need to do this once)
+        if obstacles is None and hasattr(env.unwrapped, 'scene'):
+            obstacles = env.unwrapped.scene.obstacles
         
         while not done:
             # Get action mask from environment
@@ -862,10 +879,11 @@ def generate_final_layouts(
         quality, details = env.unwrapped.compute_layout_quality()
         
         # Get sunlight grid for visualization using proper simulator method
+        # Pass obstacles so their shadows are included in the sunlight heatmap
         sunlight_grid = None
         if not use_mock and len(buildings) > 0:
             from envs.sunlight_wrapper import SunlightSimulator
-            sim = SunlightSimulator()
+            sim = SunlightSimulator(obstacles=scene.obstacles)
             sunlight_matrix = sim.get_sunlight_matrix(buildings)
             # Normalize to 0-1 (max 480 minutes from config)
             sunlight_grid = np.clip(sunlight_matrix / 480.0, 0.0, 1.0)
@@ -895,6 +913,7 @@ def generate_final_layouts(
             buildings=buildings,
             quality_details=details,
             sunlight_map=sunlight_grid,
+            obstacles=obstacles,
             save_path=save_path,
             title=f'Layout {ep + 1}: {len(buildings)} buildings, Quality={quality:.4f}',
             show=False,
@@ -912,6 +931,7 @@ def generate_final_layouts(
         buildings=best_layout,
         quality_details=best_details,
         sunlight_map=best_sunlight_grid,
+        obstacles=scene.obstacles,
         save_path=best_save_path,
         title=f'BEST Layout: {len(best_layout)} buildings, Quality={best_quality:.4f}',
         show=False,
