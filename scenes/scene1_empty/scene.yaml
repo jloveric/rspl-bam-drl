@@ -6,4 +6,9 @@
 name: "empty"
 description: "Empty 200x200m site with no obstacles - the default baseline scene"
 
+# Site dimensions (meters)
+site:
+  width: 200    # East-West dimension
+  height: 200   # North-South dimension
+
 obstacles: []

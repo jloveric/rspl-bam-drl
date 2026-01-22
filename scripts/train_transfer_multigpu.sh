@@ -48,6 +48,9 @@ WORKER_GPUS="1,2,3,4,5,6,7"
 # Number of parallel environments
 # - 8 GPUs: 20 envs/GPU × 7 worker GPUs = 140 envs (GPU 0 for learner)
 # - Single GPU: 8-16 recommended
+# - IMPORTANT: For large maps (400x400), reduce to 4-6 envs/GPU to avoid
+#   CUDA context overhead and memory pressure. See comments below.
+# - For scene3_large (400x400): use N_ENVS=28 (4 envs/GPU × 7 GPUs)
 N_ENVS=140
 
 # Training hyperparameters

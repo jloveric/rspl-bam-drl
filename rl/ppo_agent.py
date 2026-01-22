@@ -141,19 +141,28 @@ class PeriodicEvalCallback(BaseCallback):
                 except Exception:
                     pass  # Will fallback below
             
+            # Get site dimensions from environment (for per-scene support)
+            site_width = getattr(base_env, 'site_width', 200)
+            site_height = getattr(base_env, 'site_height', 200)
+            
             if sunlight_grid is None:
                 # Fallback: try to create a new simulator for visualization
                 try:
                     from envs.sunlight_wrapper import SunlightSimulator
-                    temp_simulator = SunlightSimulator()
+                    temp_simulator = SunlightSimulator(
+                        site_width=site_width,
+                        site_height=site_height
+                    )
                     sunlight_grid = temp_simulator.get_sunlight_matrix(buildings)
                 except Exception:
                     # Final fallback to full sunlight (no shadows)
-                    sunlight_grid = np.full((200, 200), 480.0, dtype=np.float32)
+                    sunlight_grid = np.full((site_height, site_width), 480.0, dtype=np.float32)
         else:
             # Fallback if we can't access the base environment
             buildings = []
-            sunlight_grid = np.full((200, 200), 480.0, dtype=np.float32)
+            site_width = 200
+            site_height = 200
+            sunlight_grid = np.full((site_height, site_width), 480.0, dtype=np.float32)
             num_buildings = info[0].get('num_buildings', 0) if info else 0
         
         # Print text summary
@@ -182,6 +191,8 @@ class PeriodicEvalCallback(BaseCallback):
             episode_num=self.episode_count,
             save_path=save_path,
             show=False,
+            site_width=site_width,
+            site_height=site_height,
         )
         
         if self.verbose > 0:

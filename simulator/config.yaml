@@ -22,7 +22,11 @@ building:
 # 计算设置
 computation:
   device: "cuda"  # 或 "cpu"
-  batch_size: 1000  # 每批处理的采样点数
+  # batch_size: Points per batch for ray-triangle intersection
+  # - For 200x200 maps: 1000 is fine (40 batches)
+  # - For 400x400 maps: increase to 4000 to reduce batch count (40 batches)
+  #   This reduces GPU kernel launch overhead and empty_cache() calls
+  batch_size: 4000  # 每批处理的采样点数 (increased for large maps)
   use_early_exit: true  # 是否使用早期退出优化
   
 # RL接口设置

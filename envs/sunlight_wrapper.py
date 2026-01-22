@@ -28,9 +28,11 @@ if TYPE_CHECKING:
 BUILDING_WIDTH = 30      # East-West dimension in meters
 BUILDING_DEPTH = 15      # North-South dimension in meters
 BUILDING_HEIGHT = 54     # Height in meters
-SITE_WIDTH = 200         # Site width in meters
-SITE_HEIGHT = 200        # Site height in meters
 SAMPLING_RESOLUTION = 1.0  # Sampling point spacing in meters (1m grid)
+
+# Default site dimensions (can be overridden per-scene)
+DEFAULT_SITE_WIDTH = 200   # Site width in meters
+DEFAULT_SITE_HEIGHT = 200  # Site height in meters
 # =============================================================================
 
 
@@ -40,10 +42,16 @@ class SunlightSimulator:
     
     This class interfaces with the SunlightAnalyzer which uses PyTorch
     for GPU-accelerated ray tracing to compute sunlight visibility.
+    
+    Supports CUDA stream parallelization for running multiple simulators
+    concurrently on the same GPU.
     """
     
     def __init__(self, config_path: Optional[str] = None, force_cpu: bool = False,
-                 obstacles: Optional[List['Obstacle']] = None):
+                 obstacles: Optional[List['Obstacle']] = None,
+                 site_width: int = DEFAULT_SITE_WIDTH,
+                 site_height: int = DEFAULT_SITE_HEIGHT,
+                 cuda_stream: Optional[torch.cuda.Stream] = None):
         """
         Initialize the sunlight simulator wrapper.
         
@@ -51,6 +59,10 @@ class SunlightSimulator:
             config_path: Path to config.yaml. If None, uses default location.
             force_cpu: If True, force CPU computation (for worker processes)
             obstacles: Optional list of scene obstacles that cast shadows
+            site_width: Site width in meters (default 200, can be overridden per-scene)
+            site_height: Site height in meters (default 200, can be overridden per-scene)
+            cuda_stream: Optional CUDA stream for parallel execution. Each environment
+                        should have its own stream to enable concurrent GPU execution.
         """
         if config_path is None:
             # Default config path relative to simulator module
@@ -59,6 +71,11 @@ class SunlightSimulator:
         
         self.force_cpu = force_cpu
         self.obstacles = obstacles or []  # Store obstacles for shadow casting
+        self.cuda_stream = cuda_stream
+        
+        # Store site dimensions (per-scene configurable)
+        self.site_width = site_width
+        self.site_height = site_height
         
         # Change to simulator directory for relative path resolution
         original_cwd = os.getcwd()
@@ -66,7 +83,15 @@ class SunlightSimulator:
         
         try:
             os.chdir(simulator_dir)
-            self.analyzer = SunlightAnalyzer(Path(config_path).name, force_cpu=force_cpu)
+            # Pass grid size override to analyzer based on site dimensions
+            # Assuming square grid, use the max dimension
+            grid_size_override = max(site_width, site_height)
+            self.analyzer = SunlightAnalyzer(
+                Path(config_path).name, 
+                force_cpu=force_cpu,
+                grid_size_override=grid_size_override,
+                cuda_stream=cuda_stream
+            )
         finally:
             os.chdir(original_cwd)
         
@@ -74,7 +99,7 @@ class SunlightSimulator:
         self.max_duration = self.analyzer.config.get('sunlight', {}).get('max_duration', 480.0)
         self.num_rays = self.analyzer.num_rays
         
-        # Grid parameters
+        # Grid parameters (now from scene dimensions, not config)
         self.grid_size = self.analyzer.grid_size
         
         # Cache for simulation results (with size limits)
@@ -214,7 +239,7 @@ class SunlightSimulator:
             return southern_edge_daylight
         
         # Build a lookup from (x, y) -> daylight value
-        # Grid is 200x200 with 1m spacing
+        # Grid uses 1m spacing
         point_to_daylight = {}
         for i, point in enumerate(simulate_points):
             if i < len(time_values):
@@ -242,7 +267,7 @@ class SunlightSimulator:
             west_x = cx - BUILDING_WIDTH // 2
             east_x = cx + BUILDING_WIDTH // 2  # This is exclusive upper bound
             west_x = max(0, west_x)
-            east_x = min(SITE_WIDTH, east_x)  # Use SITE_WIDTH not SITE_WIDTH - 1 since it's exclusive
+            east_x = min(self.site_width, east_x)  # Use site_width (not hardcoded)
             
             # Collect daylight values at southern edge
             edge_daylight = []
@@ -354,7 +379,7 @@ class SunlightSimulator:
             building_centers: List of building center coordinates
         
         Returns:
-            2D numpy array of shape (SITE_HEIGHT, SITE_WIDTH) where each cell 
+            2D numpy array of shape (site_height, site_width) where each cell 
             contains the sunlight duration at that point.
         """
         result = self.run_simulation(building_centers)
@@ -367,7 +392,7 @@ class SunlightSimulator:
             # Default to 0.0 (no sunlight) for unknown/error cases.
             # This is the conservative approach - positions without simulation data
             # are treated as having insufficient sunlight.
-            return np.zeros((SITE_HEIGHT, SITE_WIDTH), dtype=np.float32)
+            return np.zeros((self.site_height, self.site_width), dtype=np.float32)
         
         # The grid is stored in row-major order (x varies fastest)
         # grid_size x grid_size points
@@ -386,6 +411,16 @@ class SunlightSimulator:
     def get_last_result(self) -> Optional[Dict[str, Any]]:
         """Get the last simulation result without re-running simulation."""
         return self._last_result
+    
+    def synchronize(self):
+        """Synchronize the CUDA stream (wait for all GPU operations to complete)."""
+        if hasattr(self, 'analyzer') and self.analyzer is not None:
+            self.analyzer.synchronize()
+    
+    @property
+    def stream(self) -> Optional[torch.cuda.Stream]:
+        """Get the CUDA stream used by this simulator."""
+        return self.cuda_stream
 
 
 # Convenience function for direct import

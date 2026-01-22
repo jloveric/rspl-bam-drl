@@ -10,6 +10,11 @@
 name: "center_barrier"
 description: "Test scene with 30x30m square barrier in center for validation"
 
+# Site dimensions (meters)
+site:
+  width: 200    # East-West dimension
+  height: 200   # North-South dimension
+
 obstacles:
   - name: "center_barrier"
     x: 100          # Center of 200m site (E-W)

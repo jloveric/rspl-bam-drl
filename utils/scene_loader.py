@@ -122,10 +122,14 @@ class Scene:
         name: Human-readable scene identifier
         description: Optional description of the scene
         obstacles: List of obstacles in the scene
+        site_width: Site width in meters (East-West dimension)
+        site_height: Site height in meters (North-South dimension)
     """
     name: str
     description: str = ""
     obstacles: List[Obstacle] = field(default_factory=list)
+    site_width: int = 200   # Default for backward compatibility
+    site_height: int = 200  # Default for backward compatibility
     
     def get_obstacle_positions(self) -> List[Tuple[int, int]]:
         """
@@ -167,6 +171,10 @@ class Scene:
         return {
             'name': self.name,
             'description': self.description,
+            'site': {
+                'width': self.site_width,
+                'height': self.site_height,
+            },
             'obstacles': [obs.to_dict() for obs in self.obstacles],
         }
     
@@ -177,19 +185,30 @@ class Scene:
             Obstacle.from_dict(obs_data) 
             for obs_data in data.get('obstacles', [])
         ]
+        # Parse site dimensions with defaults for backward compatibility
+        site_data = data.get('site', {})
         return cls(
             name=data.get('name', 'unnamed'),
             description=data.get('description', ''),
             obstacles=obstacles,
+            site_width=int(site_data.get('width', 200)),
+            site_height=int(site_data.get('height', 200)),
         )
     
     @classmethod
-    def empty(cls) -> 'Scene':
-        """Create an empty scene with no obstacles."""
+    def empty(cls, site_width: int = 200, site_height: int = 200) -> 'Scene':
+        """Create an empty scene with no obstacles.
+        
+        Args:
+            site_width: Site width in meters (default 200)
+            site_height: Site height in meters (default 200)
+        """
         return cls(
             name='empty',
             description='Empty site with no obstacles',
             obstacles=[],
+            site_width=site_width,
+            site_height=site_height,
         )
 
 

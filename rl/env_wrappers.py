@@ -17,12 +17,8 @@ from envs.building_layout_env import (
     BUILDING_WIDTH, 
     BUILDING_DEPTH, 
     BUILDING_HEIGHT,
-    SITE_WIDTH,
-    SITE_HEIGHT,
-    VALID_X_MIN,
-    VALID_X_MAX,
-    VALID_Y_MIN,
-    VALID_Y_MAX,
+    DEFAULT_SITE_WIDTH,
+    DEFAULT_SITE_HEIGHT,
     MIN_SPACING_EW,
     MIN_SPACING_NS,
 )
@@ -115,6 +111,10 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
         self.__dict__.update(state)
     
     def step(self, action):
+        # If in deferred simulation mode, delegate to step_deferred
+        if getattr(self, 'deferred_simulation', False):
+            return self.step_deferred(action)
+        
         obs, reward, terminated, truncated, info = super().step(action)
         self._episode_buildings = len(self.buildings)
         
@@ -188,8 +188,8 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
     
     def _get_quadrant(self, x: int, y: int) -> int:
         """Get quadrant index (0=SW, 1=SE, 2=NW, 3=NE)."""
-        qx = 1 if x >= SITE_WIDTH // 2 else 0
-        qy = 1 if y >= SITE_HEIGHT // 2 else 0
+        qx = 1 if x >= self.site_width // 2 else 0
+        qy = 1 if y >= self.site_height // 2 else 0
         return qx + 2 * qy
     
     def sync_curriculum_state(self, curriculum_target: int, best_buildings: int):
@@ -271,7 +271,7 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
                     continue  # Skip entries with fewer than 2 elements
                 x, y = int(pos[0]), int(pos[1])
                 # Basic bounds check
-                if 0 <= x < SITE_WIDTH and 0 <= y < SITE_HEIGHT:
+                if 0 <= x < self.site_width and 0 <= y < self.site_height:
                     validated_layout.append((x, y))
             
             self._reference_layout = validated_layout
@@ -385,7 +385,7 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
             (is_valid, failure_reason) tuple
         """
         # 1. Boundary check
-        if not (VALID_X_MIN <= x <= VALID_X_MAX and VALID_Y_MIN <= y <= VALID_Y_MAX):
+        if not (self.valid_x_min <= x <= self.valid_x_max and self.valid_y_min <= y <= self.valid_y_max):
             return False, 'out_of_bounds'
         
         # 2. Check against scene obstacles (CRITICAL: prevents collision with obstacles)
@@ -537,8 +537,8 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
                         self._guided_start_positions = set(valid_buildings)
                         
                         # Recompute everything for the reduced layout
-                        self.occupancy_grid = np.zeros((SITE_HEIGHT, SITE_WIDTH), dtype=np.float32)
-                        self.height_grid = np.zeros((SITE_HEIGHT, SITE_WIDTH), dtype=np.float32)
+                        self.occupancy_grid = np.zeros((self.site_height, self.site_width), dtype=np.float32)
+                        self.height_grid = np.zeros((self.site_height, self.site_width), dtype=np.float32)
                         self._update_grids_for_buildings(valid_buildings)
                         
                         if valid_buildings:
@@ -687,9 +687,9 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
         
         for x, y in buildings:
             x_min = max(0, x - half_w_floor)
-            x_max = min(SITE_WIDTH, x + half_w_ceil)
+            x_max = min(self.site_width, x + half_w_ceil)
             y_min = max(0, y - half_d_floor)
-            y_max = min(SITE_HEIGHT, y + half_d_ceil)
+            y_max = min(self.site_height, y + half_d_ceil)
             self.occupancy_grid[y_min:y_max, x_min:x_max] = 1.0
             self.height_grid[y_min:y_max, x_min:x_max] = BUILDING_HEIGHT / 100.0
     
@@ -738,6 +738,87 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
     # NOTE: Episode tracking is handled by TerminationCallback in train.py,
     # not by environment class methods. This ensures correct tracking with
     # SubprocVecEnv where class variables don't sync across processes.
+    
+    # =========================================================================
+    # DEFERRED SIMULATION METHODS (for batched execution)
+    # These override parent methods to add wrapper-specific reward shaping
+    # =========================================================================
+    
+    def step_deferred(self, action):
+        """
+        Deferred step for batched simulation - applies action without simulation.
+        """
+        obs, reward, terminated, truncated, info = super().step_deferred(action)
+        self._episode_buildings = len(self.buildings)
+        return obs, reward, terminated, truncated, info
+    
+    def apply_batched_simulation_result(self, sunlight_grid):
+        """
+        Apply batched simulation result from BatchedSunlightVecEnv.
+        """
+        super().apply_batched_simulation_result(sunlight_grid)
+    
+    def finalize_step(self):
+        """
+        Finalize step after batched simulation - adds wrapper-specific reward shaping.
+        """
+        # Get base results from parent
+        obs, reward, terminated, truncated, info = super().finalize_step()
+        
+        # Add wrapper-specific reward shaping (same as regular step)
+        self._episode_buildings = len(self.buildings)
+        
+        # Add exploration bonus for placing in underused quadrants
+        if info.get('placement_valid', False) and len(self.buildings) > 0:
+            bx, by = self.buildings[-1]
+            quadrant = self._get_quadrant(bx, by)
+            
+            usage = self._local_quadrant_ema[quadrant]
+            exploration_bonus = EpisodeMonitorEnv.exploration_bonus_scale * (0.25 - usage) * 4
+            exploration_bonus = max(0, exploration_bonus)
+            reward += exploration_bonus
+            info['exploration_bonus'] = exploration_bonus
+            
+            if self._synced_curriculum_target >= self._synced_best_buildings - 1:
+                similarity_bonus = self._compute_reference_similarity_bonus(bx, by)
+                reward += similarity_bonus
+                info['similarity_bonus'] = similarity_bonus
+        
+        # Add curriculum-based terminal reward adjustment
+        if terminated:
+            num_buildings = self._episode_buildings
+            target = self._synced_curriculum_target
+            best = self._synced_best_buildings
+            
+            if num_buildings > target:
+                excess = num_buildings - target
+                bonus = 10.0 * excess
+                reward += bonus
+                info['curriculum_bonus'] = bonus
+            elif num_buildings == target:
+                reward += 2.0
+                info['curriculum_bonus'] = 2.0
+            else:
+                shortfall = target - num_buildings
+                penalty = -1.0 * shortfall
+                reward += penalty
+                info['curriculum_bonus'] = penalty
+            
+            valid_remaining = info.get('valid_actions_remaining', 0)
+            if valid_remaining > 0 and num_buildings >= target - 1:
+                proximity_to_best = num_buildings / max(best, 1)
+                hindsight = EpisodeMonitorEnv.hindsight_bonus_scale * min(valid_remaining / 100, 1.0) * proximity_to_best
+                reward += hindsight
+                info['hindsight_bonus'] = hindsight
+            
+            info['curriculum_target'] = target
+            info['episode_buildings'] = num_buildings
+            info['episode_complete'] = True
+            info['building_positions'] = list(self.buildings)
+            
+            self._update_quadrant_usage()
+        
+        return obs, reward, terminated, truncated, info
     
     @classmethod
     def reset_tracking(cls):
@@ -804,6 +885,10 @@ class Phase2MonitorEnv(BuildingLayoutEnv):
         self.__dict__.update(state)
     
     def step(self, action):
+        # If in deferred simulation mode, delegate to step_deferred
+        if getattr(self, 'deferred_simulation', False):
+            return self.step_deferred(action)
+        
         obs, reward, terminated, truncated, info = super().step(action)
         
         # Track quality if we've reached max buildings
@@ -814,6 +899,42 @@ class Phase2MonitorEnv(BuildingLayoutEnv):
             self._episode_layout = list(self.buildings)
         
         # Pass episode data to callback through info dict (for SubprocVecEnv compatibility)
+        if terminated:
+            info['phase2_episode_complete'] = True
+            info['phase2_num_buildings'] = len(self.buildings)
+            info['phase2_reached_max'] = self.max_buildings is not None and len(self.buildings) >= self.max_buildings
+            if self.max_buildings is not None and len(self.buildings) >= self.max_buildings:
+                info['phase2_quality'] = self._episode_quality
+                info['phase2_details'] = dict(self._episode_details)
+                info['phase2_layout'] = list(self._episode_layout)
+        
+        return obs, reward, terminated, truncated, info
+    
+    # =========================================================================
+    # DEFERRED SIMULATION METHODS (for batched execution)
+    # =========================================================================
+    
+    def step_deferred(self, action):
+        """Deferred step for batched simulation."""
+        obs, reward, terminated, truncated, info = super().step_deferred(action)
+        return obs, reward, terminated, truncated, info
+    
+    def apply_batched_simulation_result(self, sunlight_grid):
+        """Apply batched simulation result from BatchedSunlightVecEnv."""
+        super().apply_batched_simulation_result(sunlight_grid)
+    
+    def finalize_step(self):
+        """Finalize step after batched simulation - adds Phase2-specific tracking."""
+        obs, reward, terminated, truncated, info = super().finalize_step()
+        
+        # Track quality if we've reached max buildings
+        if self.max_buildings is not None and len(self.buildings) >= self.max_buildings:
+            quality, details = self.compute_layout_quality()
+            self._episode_quality = quality
+            self._episode_details = details
+            self._episode_layout = list(self.buildings)
+        
+        # Pass episode data to callback through info dict
         if terminated:
             info['phase2_episode_complete'] = True
             info['phase2_num_buildings'] = len(self.buildings)

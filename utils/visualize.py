@@ -18,8 +18,10 @@ import matplotlib.colors as mcolors
 # =============================================================================
 BUILDING_WIDTH = 30      # East-West dimension in meters
 BUILDING_DEPTH = 15      # North-South dimension in meters
-SITE_WIDTH = 200         # Site width in meters
-SITE_HEIGHT = 200        # Site height in meters
+
+# Default site dimensions (can be overridden per-scene)
+DEFAULT_SITE_WIDTH = 200   # Site width in meters
+DEFAULT_SITE_HEIGHT = 200  # Site height in meters
 # =============================================================================
 
 
@@ -31,6 +33,8 @@ def visualize_layout(
     title: Optional[str] = None,
     show: bool = True,
     figsize: Tuple[int, int] = (12, 10),
+    site_width: int = DEFAULT_SITE_WIDTH,
+    site_height: int = DEFAULT_SITE_HEIGHT,
 ) -> Optional[plt.Figure]:
     """
     Visualize a building layout on the site.
@@ -43,6 +47,8 @@ def visualize_layout(
         title: Plot title
         show: Whether to display the plot
         figsize: Figure size
+        site_width: Site width in meters (default 200)
+        site_height: Site height in meters (default 200)
     
     Returns:
         Matplotlib figure if show=False, else None
@@ -54,7 +60,7 @@ def visualize_layout(
         im = ax.imshow(
             sunlight_map,
             origin='lower',
-            extent=[0, SITE_WIDTH, 0, SITE_HEIGHT],
+            extent=[0, site_width, 0, site_height],
             cmap='YlOrRd',
             alpha=0.7,
         )
@@ -65,7 +71,7 @@ def visualize_layout(
     
     # Plot site boundary
     site_rect = Rectangle(
-        (0, 0), SITE_WIDTH, SITE_HEIGHT,
+        (0, 0), site_width, site_height,
         linewidth=2, edgecolor='black', facecolor='none',
         linestyle='-'
     )
@@ -110,8 +116,8 @@ def visualize_layout(
         )
     
     # Set axis properties
-    ax.set_xlim(-5, SITE_WIDTH + 5)
-    ax.set_ylim(-5, SITE_HEIGHT + 5)
+    ax.set_xlim(-5, site_width + 5)
+    ax.set_ylim(-5, site_height + 5)
     ax.set_aspect('equal')
     ax.set_xlabel('X (East-West) [m]', fontsize=12)
     ax.set_ylabel('Y (North-South) [m]', fontsize=12)
@@ -152,6 +158,8 @@ def visualize_episode(
     save_path: Optional[str] = None,
     title: Optional[str] = None,
     show: bool = True,
+    site_width: int = DEFAULT_SITE_WIDTH,
+    site_height: int = DEFAULT_SITE_HEIGHT,
 ) -> Optional[plt.Figure]:
     """
     Visualize the progression of placements during an episode.
@@ -162,6 +170,8 @@ def visualize_episode(
         save_path: Path to save the figure
         title: Plot title
         show: Whether to display the plot
+        site_width: Site width in meters (default 200)
+        site_height: Site height in meters (default 200)
     
     Returns:
         Matplotlib figure if show=False, else None
@@ -174,7 +184,7 @@ def visualize_episode(
     
     # Site boundary
     site_rect = Rectangle(
-        (0, 0), SITE_WIDTH, SITE_HEIGHT,
+        (0, 0), site_width, site_height,
         linewidth=2, edgecolor='black', facecolor='none',
     )
     ax1.add_patch(site_rect)
@@ -204,8 +214,8 @@ def visualize_episode(
             fontsize=12, fontweight='bold', color='white',
         )
     
-    ax1.set_xlim(-5, SITE_WIDTH + 5)
-    ax1.set_ylim(-5, SITE_HEIGHT + 5)
+    ax1.set_xlim(-5, site_width + 5)
+    ax1.set_ylim(-5, site_height + 5)
     ax1.set_aspect('equal')
     ax1.set_xlabel('X (East-West) [m]')
     ax1.set_ylabel('Y (North-South) [m]')
@@ -260,6 +270,8 @@ def create_layout_animation(
     placements_history: List[Dict[str, Any]],
     save_path: str,
     fps: int = 2,
+    site_width: int = DEFAULT_SITE_WIDTH,
+    site_height: int = DEFAULT_SITE_HEIGHT,
 ) -> None:
     """
     Create an animation of the building placement process.
@@ -268,6 +280,8 @@ def create_layout_animation(
         placements_history: List of placement records (must include 'center' for valid)
         save_path: Path to save the animation (e.g., 'animation.gif')
         fps: Frames per second
+        site_width: Site width in meters (default 200)
+        site_height: Site height in meters (default 200)
     """
     try:
         from matplotlib.animation import FuncAnimation, PillowWriter
@@ -279,8 +293,8 @@ def create_layout_animation(
     
     def init():
         ax.clear()
-        ax.set_xlim(-5, SITE_WIDTH + 5)
-        ax.set_ylim(-5, SITE_HEIGHT + 5)
+        ax.set_xlim(-5, site_width + 5)
+        ax.set_ylim(-5, site_height + 5)
         ax.set_aspect('equal')
         return []
     
@@ -290,14 +304,18 @@ def create_layout_animation(
         
         # Site boundary
         site_rect = Rectangle(
-            (0, 0), SITE_WIDTH, SITE_HEIGHT,
+            (0, 0), site_width, site_height,
             linewidth=2, edgecolor='black', facecolor='none',
         )
         ax.add_patch(site_rect)
         
-        # Valid region
+        # Valid region (compute dynamically based on site dimensions)
+        valid_x_min = BUILDING_WIDTH // 2  # = 15
+        valid_y_min = (BUILDING_DEPTH + 1) // 2  # = 8
+        valid_width = site_width - BUILDING_WIDTH  # e.g., 200 - 30 = 170
+        valid_height = site_height - (BUILDING_DEPTH + 1)  # e.g., 200 - 16 = 184
         valid_rect = Rectangle(
-            (15, 8), 170, 184,
+            (valid_x_min, valid_y_min), valid_width, valid_height,
             linewidth=1, edgecolor='green', facecolor='lightgreen',
             alpha=0.2, linestyle='--'
         )
@@ -321,8 +339,8 @@ def create_layout_animation(
             )
             ax.add_patch(building_rect)
         
-        ax.set_xlim(-5, SITE_WIDTH + 5)
-        ax.set_ylim(-5, SITE_HEIGHT + 5)
+        ax.set_xlim(-5, site_width + 5)
+        ax.set_ylim(-5, site_height + 5)
         ax.set_aspect('equal')
         ax.set_title(f'Step {frame + 1}: {len(buildings)} buildings')
         ax.grid(True, alpha=0.3)
@@ -347,6 +365,8 @@ def visualize_placement_with_sunlight(
     save_path: Optional[str] = None,
     show: bool = False,
     figsize: Tuple[int, int] = (16, 7),
+    site_width: int = DEFAULT_SITE_WIDTH,
+    site_height: int = DEFAULT_SITE_HEIGHT,
 ) -> Optional[plt.Figure]:
     """
     Visualize building placement with sunlight heatmap in a dual-panel layout.
@@ -360,6 +380,8 @@ def visualize_placement_with_sunlight(
         save_path: Path to save the figure
         show: Whether to display the plot
         figsize: Figure size
+        site_width: Site width in meters (default 200)
+        site_height: Site height in meters (default 200)
     
     Returns:
         Matplotlib figure if show=False, else None
@@ -374,7 +396,7 @@ def visualize_placement_with_sunlight(
     
     # Site boundary
     site_rect = Rectangle(
-        (0, 0), SITE_WIDTH, SITE_HEIGHT,
+        (0, 0), site_width, site_height,
         linewidth=2, edgecolor='black', facecolor='none',
     )
     ax1.add_patch(site_rect)
@@ -415,8 +437,8 @@ def visualize_placement_with_sunlight(
                 'r-', linewidth=2, alpha=0.6,
             )
     
-    ax1.set_xlim(-5, SITE_WIDTH + 5)
-    ax1.set_ylim(-5, SITE_HEIGHT + 5)
+    ax1.set_xlim(-5, site_width + 5)
+    ax1.set_ylim(-5, site_height + 5)
     ax1.set_aspect('equal')
     ax1.set_xlabel('X (East-West) [m]', fontsize=11)
     ax1.set_ylabel('Y (North-South) [m]', fontsize=11)
@@ -449,7 +471,7 @@ def visualize_placement_with_sunlight(
     im = ax2.imshow(
         display_grid,
         origin='lower',
-        extent=[0, SITE_WIDTH, 0, SITE_HEIGHT],
+        extent=[0, site_width, 0, site_height],
         cmap=cmap_sunlight,
         vmin=0,
         vmax=1,
@@ -484,8 +506,8 @@ def visualize_placement_with_sunlight(
             bbox=dict(boxstyle='circle,pad=0.2', facecolor='white', alpha=0.7),
         )
     
-    ax2.set_xlim(0, SITE_WIDTH)
-    ax2.set_ylim(0, SITE_HEIGHT)
+    ax2.set_xlim(0, site_width)
+    ax2.set_ylim(0, site_height)
     ax2.set_xlabel('X (East-West) [m]', fontsize=11)
     ax2.set_ylabel('Y (North-South) [m]', fontsize=11)
     ax2.set_title('Sunlight Duration Heatmap', fontsize=13, fontweight='bold')
@@ -532,6 +554,8 @@ def visualize_layout_with_quality(
     title: Optional[str] = None,
     show: bool = False,
     figsize: Tuple[int, int] = (13, 10),
+    site_width: int = DEFAULT_SITE_WIDTH,
+    site_height: int = DEFAULT_SITE_HEIGHT,
 ) -> Optional[plt.Figure]:
     """
     Visualize a building layout with quality metrics and sunlight heatmap.
@@ -542,12 +566,14 @@ def visualize_layout_with_quality(
     Args:
         buildings: List of (x, y) building center coordinates
         quality_details: Dictionary with quality scores (sunlight_score, distribution_score, combined_score)
-        sunlight_map: Optional 2D array of sunlight duration values (200x200, normalized 0-1)
+        sunlight_map: Optional 2D array of sunlight duration values (normalized 0-1)
         obstacles: Optional list of Obstacle objects to render (from scene)
         save_path: Path to save the figure
         title: Plot title
         show: Whether to display the plot
         figsize: Figure size
+        site_width: Site width in meters (default 200)
+        site_height: Site height in meters (default 200)
     
     Returns:
         Matplotlib figure if show=False, else None
@@ -586,7 +612,7 @@ def visualize_layout_with_quality(
         ax_main.imshow(
             display_sunlight,
             origin='lower',
-            extent=[0, SITE_WIDTH, 0, SITE_HEIGHT],
+            extent=[0, site_width, 0, site_height],
             cmap=cmap_sunlight,
             alpha=0.85,
             vmin=0,
@@ -597,14 +623,14 @@ def visualize_layout_with_quality(
     
     # Site boundary
     site_rect = Rectangle(
-        (0, 0), SITE_WIDTH, SITE_HEIGHT,
+        (0, 0), site_width, site_height,
         linewidth=2, edgecolor='white', facecolor='none',
     )
     ax_main.add_patch(site_rect)
     
     # Plot quadrant divisions
-    ax_main.axhline(y=SITE_HEIGHT/2, color='white', linestyle=':', alpha=0.3, linewidth=1)
-    ax_main.axvline(x=SITE_WIDTH/2, color='white', linestyle=':', alpha=0.3, linewidth=1)
+    ax_main.axhline(y=site_height/2, color='white', linestyle=':', alpha=0.3, linewidth=1)
+    ax_main.axvline(x=site_width/2, color='white', linestyle=':', alpha=0.3, linewidth=1)
     
     # Plot obstacles (from scene) - render before buildings so buildings appear on top
     if obstacles:
@@ -667,8 +693,8 @@ def visualize_layout_with_quality(
                 color='#ff5252', linewidth=2, alpha=0.8,
             )
     
-    ax_main.set_xlim(-5, SITE_WIDTH + 5)
-    ax_main.set_ylim(-5, SITE_HEIGHT + 5)
+    ax_main.set_xlim(-5, site_width + 5)
+    ax_main.set_ylim(-5, site_height + 5)
     ax_main.set_aspect('equal')
     ax_main.set_xlabel('X (East-West) [m]', fontsize=11, color='#333')
     ax_main.set_ylabel('Y (North-South) [m]', fontsize=11, color='#333')
@@ -741,12 +767,27 @@ def visualize_layout_with_quality(
                  fontsize=12, fontweight='bold', transform=ax_info.transAxes)
     
     if len(buildings) > 0:
-        # Compact single column format
-        coord_lines = [f'{i+1}:({x},{y})' for i, (x, y) in enumerate(buildings)]
+        # Two-column format for better readability with many buildings
+        n_buildings = len(buildings)
+        half = (n_buildings + 1) // 2  # First column gets extra item if odd
+        
+        # Build two columns
+        col1_lines = [f'{i+1}:({x},{y})' for i, (x, y) in enumerate(buildings[:half])]
+        col2_lines = [f'{i+1+half}:({x},{y})' for i, (x, y) in enumerate(buildings[half:])]
+        
+        # Pad shorter column if needed
+        max_len = max(len(col1_lines), len(col2_lines))
+        while len(col1_lines) < max_len:
+            col1_lines.append('')
+        while len(col2_lines) < max_len:
+            col2_lines.append('')
+        
+        # Combine columns with spacing
+        coord_lines = [f'{c1:<14}{c2}' for c1, c2 in zip(col1_lines, col2_lines)]
         coord_text = '\n'.join(coord_lines)
         
         ax_info.text(0.05, coord_y - 0.05, coord_text, ha='left', va='top',
-                     fontsize=9, fontfamily='monospace', transform=ax_info.transAxes,
+                     fontsize=8, fontfamily='monospace', transform=ax_info.transAxes,
                      bbox=dict(boxstyle='round,pad=0.2', facecolor='white', 
                               edgecolor='gray', alpha=0.9))
     
@@ -883,7 +924,11 @@ def generate_final_layouts(
         sunlight_grid = None
         if not use_mock and len(buildings) > 0:
             from envs.sunlight_wrapper import SunlightSimulator
-            sim = SunlightSimulator(obstacles=scene.obstacles)
+            sim = SunlightSimulator(
+                obstacles=scene.obstacles,
+                site_width=scene.site_width,
+                site_height=scene.site_height
+            )
             sunlight_matrix = sim.get_sunlight_matrix(buildings)
             # Normalize to 0-1 (max 480 minutes from config)
             sunlight_grid = np.clip(sunlight_matrix / 480.0, 0.0, 1.0)
@@ -917,6 +962,8 @@ def generate_final_layouts(
             save_path=save_path,
             title=f'Layout {ep + 1}: {len(buildings)} buildings, Quality={quality:.4f}',
             show=False,
+            site_width=scene.site_width,
+            site_height=scene.site_height,
         )
         
         print(f"  Layout {ep + 1:2d}: {len(buildings)} buildings, "
@@ -935,6 +982,8 @@ def generate_final_layouts(
         save_path=best_save_path,
         title=f'BEST Layout: {len(best_layout)} buildings, Quality={best_quality:.4f}',
         show=False,
+        site_width=scene.site_width,
+        site_height=scene.site_height,
     )
     
     # Summary statistics

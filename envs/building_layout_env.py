@@ -23,25 +23,39 @@ from utils.scene_loader import Scene, Obstacle, load_scene
 BUILDING_WIDTH = 30      # East-West dimension in meters
 BUILDING_DEPTH = 15      # North-South dimension in meters  
 BUILDING_HEIGHT = 54     # Height in meters
-SITE_WIDTH = 200         # Site width in meters
-SITE_HEIGHT = 200        # Site height in meters
 SAMPLING_RESOLUTION = 1.0  # Sampling point spacing in meters (1m grid)
+
+# Default site dimensions (can be overridden per-scene)
+DEFAULT_SITE_WIDTH = 200   # Site width in meters
+DEFAULT_SITE_HEIGHT = 200  # Site height in meters
 # =============================================================================
 
 
 # =============================================================================
-# ACTION SPACE CONSTANTS
-# Valid building center coordinate ranges (derived from building dimensions)
+# ACTION SPACE HELPER FUNCTIONS
+# These compute valid coordinate ranges based on site dimensions
 # =============================================================================
-VALID_X_MIN = 15    # BUILDING_WIDTH / 2 = 15
-VALID_X_MAX = 185   # SITE_WIDTH - BUILDING_WIDTH / 2 = 185
-VALID_Y_MIN = 8     # Rounded up from 7.5 (BUILDING_DEPTH / 2)
-VALID_Y_MAX = 192   # Rounded down from 192.5 (SITE_HEIGHT - BUILDING_DEPTH / 2)
+def compute_valid_x_min() -> int:
+    """Minimum valid X coordinate for building center."""
+    return BUILDING_WIDTH // 2  # = 15
 
-# Number of valid positions in each axis
-NUM_VALID_X = VALID_X_MAX - VALID_X_MIN + 1  # 171 positions
-NUM_VALID_Y = VALID_Y_MAX - VALID_Y_MIN + 1  # 185 positions
-TOTAL_ACTIONS = NUM_VALID_X * NUM_VALID_Y     # 31,635 actions
+def compute_valid_x_max(site_width: int) -> int:
+    """Maximum valid X coordinate for building center."""
+    return site_width - BUILDING_WIDTH // 2  # e.g., 200 - 15 = 185
+
+def compute_valid_y_min() -> int:
+    """Minimum valid Y coordinate for building center (rounded up)."""
+    return (BUILDING_DEPTH + 1) // 2  # = 8 (rounded up from 7.5)
+
+def compute_valid_y_max(site_height: int) -> int:
+    """Maximum valid Y coordinate for building center (rounded down)."""
+    return site_height - (BUILDING_DEPTH + 1) // 2  # e.g., 200 - 8 = 192
+
+def compute_action_space_size(site_width: int, site_height: int) -> int:
+    """Compute total number of discrete actions for given site dimensions."""
+    num_valid_x = compute_valid_x_max(site_width) - compute_valid_x_min() + 1
+    num_valid_y = compute_valid_y_max(site_height) - compute_valid_y_min() + 1
+    return num_valid_x * num_valid_y
 # =============================================================================
 
 
@@ -69,25 +83,26 @@ class BuildingLayoutEnv(gym.Env):
     """
     Gymnasium environment for building layout optimization.
     
-    The agent places buildings on a 200x200m site, subject to:
+    The agent places buildings on a configurable-size site (default 200x200m), subject to:
     - Boundary constraints (buildings must fit within site)
     - No overlap between buildings
     - E-W spacing: When buildings are side-by-side (N-S overlap), spacing >= frontage (30m)
     - N-S spacing: When buildings are stacked (E-W overlap), spacing >= height × 1.2 (64.8m)
     - Sunlight requirements (southern edge >= 120 min daylight)
     
+    Site dimensions are loaded from the scene configuration file.
+    
     Observation Space:
-        Box(shape=(4, 200, 200), dtype=float32)
+        Box(shape=(4, site_height, site_width), dtype=float32)
         - Channel 0: Occupancy grid (0=empty, 1=occupied)
         - Channel 1: Building height grid (normalized 0-1)
         - Channel 2: Sunlight map (normalized 0-1)
         - Channel 3: Valid action mask grid (1=valid placement, 0=invalid)
     
     Action Space:
-        Discrete(31635) - Each action maps to a valid grid cell (x, y)
-        Action index i maps to:
-            x = i % 171 + 15  (range [15, 185])
-            y = i // 171 + 8  (range [8, 192])
+        Discrete(num_valid_x * num_valid_y) - Each action maps to a valid grid cell (x, y)
+        For 200x200 site: 31,635 actions
+        For 400x400 site: 142,835 actions
     """
     
     metadata = {'render_modes': ['human', 'rgb_array']}
@@ -111,6 +126,11 @@ class BuildingLayoutEnv(gym.Env):
         force_cpu: bool = False,
         # Scene configuration
         scene_path: Optional[str] = None,
+        # CUDA stream for parallel GPU execution
+        cuda_stream=None,
+        enable_parallel: bool = True,
+        # Deferred simulation mode for batched execution
+        deferred_simulation: bool = False,
     ):
         """
         Initialize the building layout environment.
@@ -130,6 +150,13 @@ class BuildingLayoutEnv(gym.Env):
                              Episode ends when remain < remain_threshold.
             phase2_mode: If True, use Phase 2 reward function (quality-only, no count rewards)
             scene_path: Path to scene YAML file. If None, uses empty scene (no obstacles).
+            cuda_stream: Optional CUDA stream for parallel execution. If None and
+                        enable_parallel=True, a new stream will be created.
+            enable_parallel: If True, create a CUDA stream for parallel GPU execution.
+                           This allows multiple environments to run concurrently on the same GPU.
+            deferred_simulation: If True, step() will not run simulation immediately.
+                               Instead, use step_deferred() + apply_batched_simulation_result() 
+                               + finalize_step() for batched execution.
         """
         super().__init__()
         
@@ -142,12 +169,33 @@ class BuildingLayoutEnv(gym.Env):
         self.phase2_mode = phase2_mode
         self.force_cpu = force_cpu
         self.scene_path = scene_path
+        self.enable_parallel = enable_parallel
+        self.deferred_simulation = deferred_simulation
         
-        # Load scene (obstacles for placement constraints and shadow casting)
+        # Deferred simulation state (for batched execution)
+        self._deferred_step_pending = False
+        self._deferred_action = None
+        self._deferred_placement_valid = False
+        self._deferred_failure_reason = None
+        
+        # Load scene FIRST (to get site dimensions and obstacles)
         if scene_path is not None:
             self.scene = load_scene(scene_path)
         else:
             self.scene = Scene.empty()
+        
+        # Set site dimensions from scene (for per-scene configurable map sizes)
+        self.site_width = self.scene.site_width
+        self.site_height = self.scene.site_height
+        
+        # Compute action space parameters based on site dimensions
+        self.valid_x_min = compute_valid_x_min()  # = 15
+        self.valid_x_max = compute_valid_x_max(self.site_width)
+        self.valid_y_min = compute_valid_y_min()  # = 8
+        self.valid_y_max = compute_valid_y_max(self.site_height)
+        self.num_valid_x = self.valid_x_max - self.valid_x_min + 1
+        self.num_valid_y = self.valid_y_max - self.valid_y_min + 1
+        self.total_actions = self.num_valid_x * self.num_valid_y
         
         # Dynamic penalty hyperparameters
         self.K = penalty_window_k
@@ -156,20 +204,35 @@ class BuildingLayoutEnv(gym.Env):
         self.epsilon = penalty_epsilon
         self.remain_threshold = remain_threshold
         
-        # Initialize sunlight simulator (force_cpu for multiprocessing workers)
-        # Pass scene obstacles to simulator for shadow casting
-        self.simulator = SunlightSimulator(force_cpu=force_cpu, obstacles=self.scene.obstacles)
+        # Create CUDA stream for parallel execution if enabled
+        import torch
+        if cuda_stream is not None:
+            self.cuda_stream = cuda_stream
+        elif enable_parallel and not force_cpu and torch.cuda.is_available():
+            self.cuda_stream = torch.cuda.Stream()
+        else:
+            self.cuda_stream = None
         
-        # Define observation space: (4, 200, 200) normalized to [0, 1]
+        # Initialize sunlight simulator (force_cpu for multiprocessing workers)
+        # Pass scene obstacles, site dimensions, and CUDA stream for parallel execution
+        self.simulator = SunlightSimulator(
+            force_cpu=force_cpu, 
+            obstacles=self.scene.obstacles,
+            site_width=self.site_width,
+            site_height=self.site_height,
+            cuda_stream=self.cuda_stream
+        )
+        
+        # Define observation space: (4, site_height, site_width) normalized to [0, 1]
         self.observation_space = spaces.Box(
             low=0.0,
             high=1.0,
-            shape=(4, SITE_HEIGHT, SITE_WIDTH),
+            shape=(4, self.site_height, self.site_width),
             dtype=np.float32
         )
         
         # Define action space: Discrete with valid positions only
-        self.action_space = spaces.Discrete(TOTAL_ACTIONS)
+        self.action_space = spaces.Discrete(self.total_actions)
         
         # State variables (initialized in reset)
         self.buildings: List[Tuple[int, int]] = []
@@ -220,13 +283,43 @@ class BuildingLayoutEnv(gym.Env):
                 from utils.scene_loader import Scene
                 self.scene = Scene.empty()
         
-        # Recreate the simulator with same settings and obstacles
+        # Ensure site dimensions are set from scene
+        if not hasattr(self, 'site_width'):
+            self.site_width = self.scene.site_width
+        if not hasattr(self, 'site_height'):
+            self.site_height = self.scene.site_height
+        
+        # Recreate the CUDA stream if parallel was enabled
+        import torch
+        enable_parallel = getattr(self, 'enable_parallel', True)
+        force_cpu = getattr(self, 'force_cpu', False)
+        if enable_parallel and not force_cpu and torch.cuda.is_available():
+            self.cuda_stream = torch.cuda.Stream()
+        else:
+            self.cuda_stream = None
+        
+        # Initialize deferred simulation attributes if not present
+        if not hasattr(self, 'deferred_simulation'):
+            self.deferred_simulation = False
+        if not hasattr(self, '_deferred_step_pending'):
+            self._deferred_step_pending = False
+        if not hasattr(self, '_deferred_action'):
+            self._deferred_action = None
+        if not hasattr(self, '_deferred_placement_valid'):
+            self._deferred_placement_valid = False
+        if not hasattr(self, '_deferred_failure_reason'):
+            self._deferred_failure_reason = None
+        
+        # Recreate the simulator with same settings, obstacles, site dimensions, and CUDA stream
         from envs.sunlight_wrapper import SunlightSimulator
         try:
             obstacles = self.scene.obstacles if hasattr(self, 'scene') else []
             self.simulator = SunlightSimulator(
-                force_cpu=getattr(self, 'force_cpu', False),
-                obstacles=obstacles
+                force_cpu=force_cpu,
+                obstacles=obstacles,
+                site_width=self.site_width,
+                site_height=self.site_height,
+                cuda_stream=self.cuda_stream
             )
         except Exception as e:
             import sys
@@ -258,10 +351,10 @@ class BuildingLayoutEnv(gym.Env):
         # Clear invalid action history for dynamic penalty
         self.invalid_history = []
         
-        # Initialize grids
-        self.occupancy_grid = np.zeros((SITE_HEIGHT, SITE_WIDTH), dtype=np.float32)
-        self.height_grid = np.zeros((SITE_HEIGHT, SITE_WIDTH), dtype=np.float32)
-        self.sunlight_grid = np.ones((SITE_HEIGHT, SITE_WIDTH), dtype=np.float32)  # Full sunlight initially
+        # Initialize grids with site dimensions
+        self.occupancy_grid = np.zeros((self.site_height, self.site_width), dtype=np.float32)
+        self.height_grid = np.zeros((self.site_height, self.site_width), dtype=np.float32)
+        self.sunlight_grid = np.ones((self.site_height, self.site_width), dtype=np.float32)  # Full sunlight initially
         self.valid_mask = self._compute_valid_mask()
         
         # Run initial simulation (no buildings) and compute sunlight feasibility
@@ -280,11 +373,11 @@ class BuildingLayoutEnv(gym.Env):
             import sys
             print("Warning: Simulator is None, falling back to mock mode for this reset", file=sys.stderr)
             self.sunlight_sim_result = {'simulate_point': [], 'time': []}
-            self.sunlight_feasibility_mask = np.ones(TOTAL_ACTIONS, dtype=bool)
+            self.sunlight_feasibility_mask = np.ones(self.total_actions, dtype=bool)
         else:
             # Mock mode: all positions are sunlight-feasible
             self.sunlight_sim_result = {'simulate_point': [], 'time': []}
-            self.sunlight_feasibility_mask = np.ones(TOTAL_ACTIONS, dtype=bool)
+            self.sunlight_feasibility_mask = np.ones(self.total_actions, dtype=bool)
         
         # Compute combined action mask: geometric AND sunlight
         geometric_mask = self._compute_geometric_mask_1d()
@@ -610,8 +703,8 @@ class BuildingLayoutEnv(gym.Env):
         quadrant_counts = [0, 0, 0, 0]
         
         for (bx, by) in self.buildings:
-            qx = 1 if bx >= SITE_WIDTH / 2 else 0
-            qy = 1 if by >= SITE_HEIGHT / 2 else 0
+            qx = 1 if bx >= self.site_width / 2 else 0
+            qy = 1 if by >= self.site_height / 2 else 0
             quadrant_counts[qx + 2 * qy] += 1
         
         # Calculate evenness (inverse of variance)
@@ -644,11 +737,11 @@ class BuildingLayoutEnv(gym.Env):
         if self.use_mock_simulation:
             # Mock mode: return a score based on building positions
             # Buildings in the south get more "sunlight"
-            # Note: Y=0 is south, Y=200 is north in the coordinate system
+            # Note: Y=0 is south, Y=site_height is north in the coordinate system
             total_score = 0.0
             for (bx, by) in self.buildings:
                 # Lower y (more south) = better sunlight exposure
-                position_score = 1.0 - (by / SITE_HEIGHT)
+                position_score = 1.0 - (by / self.site_height)
                 total_score += position_score
             return total_score / len(self.buildings)
         
@@ -667,13 +760,13 @@ class BuildingLayoutEnv(gym.Env):
         
         for (bx, by) in self.buildings:
             # Sample sunlight at the building's south facade
-            south_y = max(0, min(SITE_HEIGHT - 1, by - half_depth))
+            south_y = max(0, min(self.site_height - 1, by - half_depth))
             facade_sunlight = []
             
             # BUG FIX: Sample 30 points to match building footprint width (30 cells)
             # Building footprint is [bx - 15, bx + 15) = 30 cells, so sample [-15, +14]
             for dx in range(-half_width, half_width):
-                x_idx = max(0, min(SITE_WIDTH - 1, bx + dx))
+                x_idx = max(0, min(self.site_width - 1, bx + dx))
                 facade_sunlight.append(grid[south_y, x_idx])
             
             # BUG FIX: Handle empty facade_sunlight list to avoid min() ValueError
@@ -760,13 +853,13 @@ class BuildingLayoutEnv(gym.Env):
         Convert discrete action index to (x, y) coordinates.
         
         Args:
-            action: Discrete action index (0 to 31634)
+            action: Discrete action index
         
         Returns:
             (x, y) building center coordinates in meters
         """
-        x = (action % NUM_VALID_X) + VALID_X_MIN
-        y = (action // NUM_VALID_X) + VALID_Y_MIN
+        x = (action % self.num_valid_x) + self.valid_x_min
+        y = (action // self.num_valid_x) + self.valid_y_min
         return x, y
     
     def _coords_to_action(self, x: int, y: int) -> int:
@@ -780,7 +873,7 @@ class BuildingLayoutEnv(gym.Env):
         Returns:
             Discrete action index
         """
-        return (y - VALID_Y_MIN) * NUM_VALID_X + (x - VALID_X_MIN)
+        return (y - self.valid_y_min) * self.num_valid_x + (x - self.valid_x_min)
     
     def _check_placement_validity(
         self, 
@@ -808,7 +901,7 @@ class BuildingLayoutEnv(gym.Env):
             (is_valid, failure_reason) tuple
         """
         # 1. Boundary check
-        if not (VALID_X_MIN <= x <= VALID_X_MAX and VALID_Y_MIN <= y <= VALID_Y_MAX):
+        if not (self.valid_x_min <= x <= self.valid_x_max and self.valid_y_min <= y <= self.valid_y_max):
             return False, 'out_of_bounds'
         
         # 2. Check against scene obstacles
@@ -954,9 +1047,9 @@ class BuildingLayoutEnv(gym.Env):
         half_d_ceil = (BUILDING_DEPTH + 1) // 2  # 8 for depth 15
         
         x_min = max(0, x - half_w_floor)
-        x_max = min(SITE_WIDTH, x + half_w_ceil)
+        x_max = min(self.site_width, x + half_w_ceil)
         y_min = max(0, y - half_d_floor)
-        y_max = min(SITE_HEIGHT, y + half_d_ceil)
+        y_max = min(self.site_height, y + half_d_ceil)
         
         # Note: Grid indices are [y, x] in numpy convention
         self.occupancy_grid[y_min:y_max, x_min:x_max] = 1.0
@@ -988,12 +1081,12 @@ class BuildingLayoutEnv(gym.Env):
         Compute a mask of valid placement positions (vectorized).
         
         Returns:
-            2D array (200, 200) with 1.0 for valid positions, 0.0 for invalid
+            2D array (site_height, site_width) with 1.0 for valid positions, 0.0 for invalid
         """
-        mask = np.zeros((SITE_HEIGHT, SITE_WIDTH), dtype=np.float32)
+        mask = np.zeros((self.site_height, self.site_width), dtype=np.float32)
         
         # Start with all positions in valid range as valid
-        mask[VALID_Y_MIN:VALID_Y_MAX+1, VALID_X_MIN:VALID_X_MAX+1] = 1.0
+        mask[self.valid_y_min:self.valid_y_max+1, self.valid_x_min:self.valid_x_max+1] = 1.0
         
         # Exclude positions blocked by scene obstacles
         for obstacle in self.scene.obstacles:
@@ -1005,10 +1098,10 @@ class BuildingLayoutEnv(gym.Env):
             half_od = obstacle.depth / 2
             
             # Exclusion zone boundaries (building centers that would overlap)
-            x_excl_min = max(VALID_X_MIN, int(obstacle.x - half_bw - half_ow))
-            x_excl_max = min(VALID_X_MAX, int(obstacle.x + half_bw + half_ow))
-            y_excl_min = max(VALID_Y_MIN, int(obstacle.y - half_bd - half_od))
-            y_excl_max = min(VALID_Y_MAX, int(obstacle.y + half_bd + half_od))
+            x_excl_min = max(self.valid_x_min, int(obstacle.x - half_bw - half_ow))
+            x_excl_max = min(self.valid_x_max, int(obstacle.x + half_bw + half_ow))
+            y_excl_min = max(self.valid_y_min, int(obstacle.y - half_bd - half_od))
+            y_excl_max = min(self.valid_y_max, int(obstacle.y + half_bd + half_od))
             
             mask[y_excl_min:y_excl_max+1, x_excl_min:x_excl_max+1] = 0.0
             
@@ -1016,15 +1109,15 @@ class BuildingLayoutEnv(gym.Env):
             # on its north side (obstacles cast shadows to the north like buildings)
             if obstacle.height >= BUILDING_HEIGHT * 0.5:
                 # E-W overlap zone: building centers that would have E-W projection overlap
-                x_overlap_min = max(VALID_X_MIN, int(obstacle.x - half_bw - half_ow + 1))
-                x_overlap_max = min(VALID_X_MAX, int(obstacle.x + half_bw + half_ow - 1))
+                x_overlap_min = max(self.valid_x_min, int(obstacle.x - half_bw - half_ow + 1))
+                x_overlap_max = min(self.valid_x_max, int(obstacle.x + half_bw + half_ow - 1))
                 
                 # N-S exclusion zone north of obstacle (scaled by obstacle height)
                 # spacing_ns = dy - (obstacle.depth/2 + building_depth/2) must be >= obstacle_spacing
                 obstacle_spacing = obstacle.height * SPACING_COEFFICIENT
                 # BUG FIX: Start exclusion zone just NORTH of obstacle (+ 1) not on its edge
-                y_excl_south = max(VALID_Y_MIN, int(obstacle.y + half_od) + 1)
-                y_excl_north = min(VALID_Y_MAX, int(obstacle.y + half_od + half_bd + obstacle_spacing))
+                y_excl_south = max(self.valid_y_min, int(obstacle.y + half_od) + 1)
+                y_excl_north = min(self.valid_y_max, int(obstacle.y + half_od + half_bd + obstacle_spacing))
                 
                 mask[y_excl_south:y_excl_north+1, x_overlap_min:x_overlap_max+1] = 0.0
         
@@ -1032,10 +1125,10 @@ class BuildingLayoutEnv(gym.Env):
         for (ex, ey) in self.buildings:
             # Create exclusion zones based on spacing constraints
             # Zone 1: Overlap zone (center distance < building dimensions)
-            x_overlap_min = max(VALID_X_MIN, ex - BUILDING_WIDTH + 1)
-            x_overlap_max = min(VALID_X_MAX, ex + BUILDING_WIDTH - 1)
-            y_overlap_min = max(VALID_Y_MIN, ey - BUILDING_DEPTH + 1)
-            y_overlap_max = min(VALID_Y_MAX, ey + BUILDING_DEPTH - 1)
+            x_overlap_min = max(self.valid_x_min, ex - BUILDING_WIDTH + 1)
+            x_overlap_max = min(self.valid_x_max, ex + BUILDING_WIDTH - 1)
+            y_overlap_min = max(self.valid_y_min, ey - BUILDING_DEPTH + 1)
+            y_overlap_max = min(self.valid_y_max, ey + BUILDING_DEPTH - 1)
             mask[y_overlap_min:y_overlap_max+1, x_overlap_min:x_overlap_max+1] = 0.0
             
             # Zone 2: E-W spacing violation zone (when N-S aligned)
@@ -1044,11 +1137,11 @@ class BuildingLayoutEnv(gym.Env):
             # So center_distance must be >= BUILDING_WIDTH + MIN_SPACING_EW = 60m
             # Use ceil() to ensure mask is conservative (excludes borderline cases)
             min_ew_center_dist = int(math.ceil(BUILDING_WIDTH + MIN_SPACING_EW))  # 60
-            x_ew_min = max(VALID_X_MIN, ex - min_ew_center_dist + 1)
-            x_ew_max = min(VALID_X_MAX, ex + min_ew_center_dist - 1)
+            x_ew_min = max(self.valid_x_min, ex - min_ew_center_dist + 1)
+            x_ew_max = min(self.valid_x_max, ex + min_ew_center_dist - 1)
             # Only when N-S overlap (y within building depth range)
-            y_ns_overlap_min = max(VALID_Y_MIN, ey - BUILDING_DEPTH + 1)
-            y_ns_overlap_max = min(VALID_Y_MAX, ey + BUILDING_DEPTH - 1)
+            y_ns_overlap_min = max(self.valid_y_min, ey - BUILDING_DEPTH + 1)
+            y_ns_overlap_max = min(self.valid_y_max, ey + BUILDING_DEPTH - 1)
             mask[y_ns_overlap_min:y_ns_overlap_max+1, x_ew_min:x_ew_max+1] = 0.0
             
             # Zone 3: N-S spacing violation zone (when E-W aligned)
@@ -1057,12 +1150,12 @@ class BuildingLayoutEnv(gym.Env):
             # So dy must be >= BUILDING_DEPTH + MIN_SPACING_NS = 79.8m
             # Use ceil() to ensure mask is conservative: excludes dy < 80 (was 79, missing 79.x cases)
             min_ns_center_dist_int = int(math.ceil(BUILDING_DEPTH + MIN_SPACING_NS))  # 80
-            y_ns_min = max(VALID_Y_MIN, ey - min_ns_center_dist_int)
-            y_ns_max = min(VALID_Y_MAX, ey + min_ns_center_dist_int)
+            y_ns_min = max(self.valid_y_min, ey - min_ns_center_dist_int)
+            y_ns_max = min(self.valid_y_max, ey + min_ns_center_dist_int)
             # Only when E-W overlap (x within building width range)
             # E-W overlap occurs when dx < BUILDING_WIDTH, i.e., spacing_ew < 0
-            x_ew_overlap_min = max(VALID_X_MIN, ex - BUILDING_WIDTH + 1)
-            x_ew_overlap_max = min(VALID_X_MAX, ex + BUILDING_WIDTH - 1)
+            x_ew_overlap_min = max(self.valid_x_min, ex - BUILDING_WIDTH + 1)
+            x_ew_overlap_max = min(self.valid_x_max, ex + BUILDING_WIDTH - 1)
             mask[y_ns_min:y_ns_max+1, x_ew_overlap_min:x_ew_overlap_max+1] = 0.0
         
         return mask
@@ -1072,7 +1165,7 @@ class BuildingLayoutEnv(gym.Env):
         Construct the observation array.
         
         Returns:
-            Observation array of shape (4, 200, 200)
+            Observation array of shape (4, site_height, site_width)
         """
         observation = np.stack([
             self.occupancy_grid,
@@ -1088,18 +1181,18 @@ class BuildingLayoutEnv(gym.Env):
         Build 2D sunlight duration grid from simulator result.
         
         Converts the simulator's list of points and times into a 2D numpy array
-        for efficient vectorized operations. Uses 1m grid (200x200).
+        for efficient vectorized operations. Uses 1m grid.
         
         Args:
             sim_result: Dictionary from simulator containing 'simulate_point' and 'time'
         
         Returns:
-            2D array of shape (SITE_HEIGHT, SITE_WIDTH) where grid[y, x] = sunlight duration.
+            2D array of shape (site_height, site_width) where grid[y, x] = sunlight duration.
             Default value is 0.0 for cells without data (treated as insufficient sunlight).
         """
         # FIX: Default to 0.0 (insufficient sunlight) so unknown positions fail sunlight check
         # This ensures positions without simulation data are treated as invalid
-        grid = np.zeros((SITE_HEIGHT, SITE_WIDTH), dtype=np.float32)
+        grid = np.zeros((self.site_height, self.site_width), dtype=np.float32)
         
         points = sim_result.get('simulate_point', [])
         times = sim_result.get('time', [])
@@ -1108,7 +1201,7 @@ class BuildingLayoutEnv(gym.Env):
             if i < len(times):
                 x_idx = int(round(pt[0]))
                 y_idx = int(round(pt[1]))
-                if 0 <= x_idx < SITE_WIDTH and 0 <= y_idx < SITE_HEIGHT:
+                if 0 <= x_idx < self.site_width and 0 <= y_idx < self.site_height:
                     grid[y_idx, x_idx] = times[i]
         
         return grid
@@ -1120,13 +1213,13 @@ class BuildingLayoutEnv(gym.Env):
         A center (cx, cy) is feasible if the south facade (at cy - BUILDING_DEPTH/2)
         has sunlight >= min_daylight at all sampling points along the building width.
         
-        Uses 1m grid (200x200) for direct index-space operations.
+        Uses 1m grid for direct index-space operations.
         
         Args:
             sim_result: Dictionary from simulator containing sunlight data
         
         Returns:
-            1D boolean array of length TOTAL_ACTIONS (True = sunlight feasible)
+            1D boolean array of length total_actions (True = sunlight feasible)
         """
         grid = self._build_sunlight_grid(sim_result)
         
@@ -1139,35 +1232,35 @@ class BuildingLayoutEnv(gym.Env):
         facade_offsets = np.arange(-half_width, half_width)
         
         # All center coordinates (same as indices since 1m grid)
-        cx_coords = np.arange(VALID_X_MIN, VALID_X_MAX + 1)  # Shape: (171,)
-        cy_coords = np.arange(VALID_Y_MIN, VALID_Y_MAX + 1)  # Shape: (185,)
+        cx_coords = np.arange(self.valid_x_min, self.valid_x_max + 1)  # Shape: (num_valid_x,)
+        cy_coords = np.arange(self.valid_y_min, self.valid_y_max + 1)  # Shape: (num_valid_y,)
         
         # Meshgrid
-        cx_grid, cy_grid = np.meshgrid(cx_coords, cy_coords)  # Both shape: (185, 171)
+        cx_grid, cy_grid = np.meshgrid(cx_coords, cy_coords)  # Both shape: (num_valid_y, num_valid_x)
         
         # South facade y-index: sample ONE ROW SOUTH of building footprint
         # Building footprint Y range: [cy - half_depth, cy + (BUILDING_DEPTH+1)//2)
         # To check sunlight on the south facade, we sample outside the building
         # BUG FIX: Previously used (cy - half_depth) which is INSIDE the building footprint
         # This caused the mask to check wrong row and miss shadow effects
-        south_y = cy_grid - half_depth - 1  # Shape: (185, 171)
+        south_y = cy_grid - half_depth - 1  # Shape: (num_valid_y, num_valid_x)
         
-        # All facade x-indices: shape (185, 171, n_facade_points)
-        facade_x = cx_grid[:, :, np.newaxis] + facade_offsets  # Shape: (185, 171, 30)
+        # All facade x-indices: shape (num_valid_y, num_valid_x, n_facade_points)
+        facade_x = cx_grid[:, :, np.newaxis] + facade_offsets  # Shape: (num_valid_y, num_valid_x, 30)
         south_y_exp = np.broadcast_to(south_y[:, :, np.newaxis], facade_x.shape)
         
         # Clip to valid grid bounds
-        facade_x = np.clip(facade_x, 0, SITE_WIDTH - 1)
-        south_y_exp = np.clip(south_y_exp, 0, SITE_HEIGHT - 1)
+        facade_x = np.clip(facade_x, 0, self.site_width - 1)
+        south_y_exp = np.clip(south_y_exp, 0, self.site_height - 1)
         
-        # Extract sunlight at all facade points: shape (185, 171, 30)
+        # Extract sunlight at all facade points: shape (num_valid_y, num_valid_x, 30)
         # 30 points matches building footprint width (30 cells from x-15 to x+14)
         facade_sunlight = grid[south_y_exp, facade_x]
         
-        # Min along facade >= threshold: shape (185, 171)
+        # Min along facade >= threshold: shape (num_valid_y, num_valid_x)
         feasible_2d = np.min(facade_sunlight, axis=2) >= self.min_daylight
         
-        # Flatten to 1D in action order: action = (y - VALID_Y_MIN) * NUM_VALID_X + (x - VALID_X_MIN)
+        # Flatten to 1D in action order: action = (y - valid_y_min) * num_valid_x + (x - valid_x_min)
         return feasible_2d.flatten().astype(bool)
     
     def _compute_geometric_mask_1d(self) -> np.ndarray:
@@ -1181,16 +1274,16 @@ class BuildingLayoutEnv(gym.Env):
         - N-S spacing >= height × coefficient (64.8m) when stacked
         
         Returns:
-            1D boolean array of length TOTAL_ACTIONS (True = valid action)
+            1D boolean array of length total_actions (True = valid action)
         """
         # Use the 2D valid mask and extract the valid region
         valid_mask_2d = self._compute_valid_mask()
         
-        # Extract the valid region [VALID_Y_MIN:VALID_Y_MAX+1, VALID_X_MIN:VALID_X_MAX+1]
-        valid_region = valid_mask_2d[VALID_Y_MIN:VALID_Y_MAX+1, VALID_X_MIN:VALID_X_MAX+1]
+        # Extract the valid region [valid_y_min:valid_y_max+1, valid_x_min:valid_x_max+1]
+        valid_region = valid_mask_2d[self.valid_y_min:self.valid_y_max+1, self.valid_x_min:self.valid_x_max+1]
         
         # Flatten in row-major order (y varies slowest, x varies fastest)
-        # This matches action encoding: action = (y - VALID_Y_MIN) * NUM_VALID_X + (x - VALID_X_MIN)
+        # This matches action encoding: action = (y - valid_y_min) * num_valid_x + (x - valid_x_min)
         return valid_region.flatten().astype(bool)
     
     def get_action_mask(self) -> np.ndarray:
@@ -1219,8 +1312,8 @@ class BuildingLayoutEnv(gym.Env):
             
             # Enable a fallback action to prevent MaskablePPO distribution errors
             # This action won't actually be executed - step() will terminate first
-            fallback_mask = np.zeros(TOTAL_ACTIONS, dtype=bool)
-            center_action = TOTAL_ACTIONS // 2  # Center of action space
+            fallback_mask = np.zeros(self.total_actions, dtype=bool)
+            center_action = self.total_actions // 2  # Center of action space
             fallback_mask[center_action] = True
             return fallback_mask
         
@@ -1301,6 +1394,286 @@ class BuildingLayoutEnv(gym.Env):
     def close(self) -> None:
         """Clean up resources."""
         pass
+    
+    # =========================================================================
+    # DEFERRED SIMULATION METHODS (for batched execution)
+    # =========================================================================
+    
+    def step_deferred(self, action: int) -> Tuple[np.ndarray, float, bool, bool, Dict[str, Any]]:
+        """
+        Execute step action WITHOUT running sunlight simulation.
+        
+        This is the first phase of batched execution:
+        1. Apply the action (place building if valid)
+        2. Skip simulation (will be done in batched mode)
+        3. Return partial results (obs will be updated in finalize_step)
+        
+        Use with BatchedSunlightVecEnv:
+        1. Call step_deferred() on all environments
+        2. Collect building states and run batched simulation
+        3. Call apply_batched_simulation_result() with simulation results
+        4. Call finalize_step() to get final observations and rewards
+        
+        Args:
+            action: Discrete action index
+        
+        Returns:
+            Tuple of (observation, reward, terminated, truncated, info)
+            NOTE: reward and observation are PARTIAL - call finalize_step() for final values
+        """
+        self.step_count += 1
+        
+        # Store action for finalize_step
+        self._deferred_action = action
+        self._deferred_step_pending = True
+        
+        # Check for no valid actions state
+        if self._no_valid_actions_state:
+            self._deferred_placement_valid = False
+            self._deferred_failure_reason = 'no_valid_actions_terminal_state'
+            return self._get_observation(), 0.0, True, False, {'deferred': True}
+        
+        if not np.any(self.action_mask_1d):
+            self._deferred_placement_valid = False
+            self._deferred_failure_reason = 'no_valid_actions_remaining'
+            return self._get_observation(), 0.0, True, False, {'deferred': True}
+        
+        # Decode action
+        x, y = self._action_to_coords(action)
+        
+        # Check geometric validity (sunlight check will be done after batched simulation)
+        is_geom_valid, failure_reason = self._check_placement_validity(x, y)
+        
+        if not is_geom_valid:
+            self.invalid_history.append(True)
+            self._deferred_placement_valid = False
+            self._deferred_failure_reason = failure_reason
+        else:
+            # Place building (but don't run simulation yet)
+            self._place_building_no_simulation(x, y)
+            self.invalid_history.append(False)
+            self._deferred_placement_valid = True
+            self._deferred_failure_reason = None
+        
+        # Return partial results - actual observation will be computed in finalize_step
+        return self._get_observation(), 0.0, False, False, {'deferred': True}
+    
+    def _place_building_no_simulation(self, x: int, y: int) -> None:
+        """
+        Place a building without updating sunlight (for deferred simulation).
+        
+        Args:
+            x: Building center X coordinate
+            y: Building center Y coordinate
+        """
+        # Add to building list
+        self.buildings.append((x, y))
+        
+        # Update occupancy grid
+        half_w_floor = BUILDING_WIDTH // 2
+        half_w_ceil = (BUILDING_WIDTH + 1) // 2
+        half_d_floor = BUILDING_DEPTH // 2
+        half_d_ceil = (BUILDING_DEPTH + 1) // 2
+        
+        x_min = max(0, x - half_w_floor)
+        x_max = min(self.site_width, x + half_w_ceil)
+        y_min = max(0, y - half_d_floor)
+        y_max = min(self.site_height, y + half_d_ceil)
+        
+        self.occupancy_grid[y_min:y_max, x_min:x_max] = 1.0
+        self.height_grid[y_min:y_max, x_min:x_max] = BUILDING_HEIGHT / 100.0
+    
+    def apply_batched_simulation_result(self, sunlight_grid: np.ndarray) -> None:
+        """
+        Apply sunlight simulation result from batched analyzer.
+        
+        This is the second phase of batched execution.
+        Called by BatchedSunlightVecEnv after batched GPU simulation.
+        
+        Args:
+            sunlight_grid: 2D array (site_height, site_width) of sunlight duration values
+        """
+        if not self._deferred_step_pending:
+            return
+        
+        # Store sunlight grid (normalized)
+        self.sunlight_grid = np.clip(sunlight_grid / 480.0, 0.0, 1.0)
+        
+        # Build simulation result in the format expected by other methods
+        # Create simulate_point and time lists from the grid
+        simulate_points = []
+        time_values = []
+        
+        for x in range(self.site_width):
+            for y in range(self.site_height):
+                simulate_points.append([float(x), float(y)])
+                time_values.append(float(sunlight_grid[y, x]))
+        
+        self.sunlight_sim_result = {
+            'simulate_point': simulate_points,
+            'time': time_values,
+        }
+        
+        # Update sunlight feasibility mask based on new simulation
+        self.sunlight_feasibility_mask = self._compute_sunlight_feasibility_mask(
+            self.sunlight_sim_result
+        )
+    
+    def finalize_step(self) -> Tuple[np.ndarray, float, bool, bool, Dict[str, Any]]:
+        """
+        Finalize step after batched simulation result is applied.
+        
+        This is the third phase of batched execution.
+        Computes final rewards, observations, and termination conditions.
+        
+        Returns:
+            Tuple of (observation, reward, terminated, truncated, info)
+        """
+        if not self._deferred_step_pending:
+            # Not in deferred mode or step already finalized
+            return self._get_observation(), 0.0, False, False, {}
+        
+        self._deferred_step_pending = False
+        
+        # Handle immediate termination cases
+        if self._deferred_failure_reason in ['no_valid_actions_terminal_state', 'no_valid_actions_remaining']:
+            terminal_reward = self._compute_terminal_reward('no_valid_actions')
+            info = {
+                'placement_valid': False,
+                'failure_reason': self._deferred_failure_reason,
+                'num_buildings': len(self.buildings),
+                'valid_actions_remaining': 0,
+                'remain': 0.0,
+                'action_mask': self.action_mask_1d,
+                'termination_reason': 'no_valid_actions',
+            }
+            return self._get_observation(), terminal_reward, True, False, info
+        
+        # Decode the deferred action
+        x, y = self._action_to_coords(self._deferred_action)
+        
+        # If geometric placement was invalid, handle it
+        if not self._deferred_placement_valid:
+            info = {
+                'placement_valid': False,
+                'failure_reason': self._deferred_failure_reason,
+                'num_buildings': len(self.buildings),
+            }
+        else:
+            # Check sunlight validity now that simulation is available
+            sunlight_valid = self._check_sunlight_requirement_from_grid(x, y)
+            
+            if sunlight_valid:
+                info = {
+                    'placement_valid': True,
+                    'building_center': (x, y),
+                    'num_buildings': len(self.buildings),
+                }
+            else:
+                # Sunlight failed - remove the building we placed
+                if self.buildings and self.buildings[-1] == (x, y):
+                    self.buildings.pop()
+                    # Revert occupancy grid
+                    half_w_floor = BUILDING_WIDTH // 2
+                    half_w_ceil = (BUILDING_WIDTH + 1) // 2
+                    half_d_floor = BUILDING_DEPTH // 2
+                    half_d_ceil = (BUILDING_DEPTH + 1) // 2
+                    
+                    x_min = max(0, x - half_w_floor)
+                    x_max = min(self.site_width, x + half_w_ceil)
+                    y_min = max(0, y - half_d_floor)
+                    y_max = min(self.site_height, y + half_d_ceil)
+                    
+                    self.occupancy_grid[y_min:y_max, x_min:x_max] = 0.0
+                    self.height_grid[y_min:y_max, x_min:x_max] = 0.0
+                
+                self.invalid_history[-1] = True  # Mark as invalid
+                self._deferred_placement_valid = False
+                
+                # Mark position as sunlight-infeasible
+                action_idx = self._coords_to_action(x, y)
+                self.sunlight_feasibility_mask[action_idx] = False
+                
+                info = {
+                    'placement_valid': False,
+                    'failure_reason': 'insufficient_sunlight',
+                    'num_buildings': len(self.buildings),
+                }
+        
+        # Update masks
+        self.valid_mask = self._compute_valid_mask()
+        geometric_mask = self._compute_geometric_mask_1d()
+        self.action_mask_1d = geometric_mask & self.sunlight_feasibility_mask
+        
+        # Compute remain ratio
+        current_valid_count = int(np.sum(self.action_mask_1d))
+        remain = current_valid_count / max(self.initial_valid_count, 1)
+        
+        # Compute reward
+        reward = self._compute_step_reward(self._deferred_placement_valid)
+        
+        info['valid_actions_remaining'] = current_valid_count
+        info['remain'] = remain
+        info['action_mask'] = self.action_mask_1d
+        
+        # Check termination
+        terminated = False
+        termination_reason = None
+        
+        if self.consecutive_failures >= 3:
+            terminated = True
+            termination_reason = 'consecutive_failures'
+        elif current_valid_count == 0:
+            terminated = True
+            termination_reason = 'no_valid_actions'
+        elif remain < self.remain_threshold:
+            terminated = True
+            termination_reason = 'area_exhausted'
+        elif self.max_buildings is not None and len(self.buildings) >= self.max_buildings:
+            terminated = True
+            termination_reason = 'max_buildings'
+        
+        if terminated:
+            reward += self._compute_terminal_reward(termination_reason)
+            info['termination_reason'] = termination_reason
+        
+        return self._get_observation(), reward, terminated, False, info
+    
+    def _check_sunlight_requirement_from_grid(self, x: int, y: int) -> bool:
+        """
+        Check sunlight requirement using the stored sunlight grid.
+        
+        This is used in deferred simulation mode where we already have
+        the simulation result but need to verify the building placement.
+        
+        Args:
+            x: Building center X coordinate
+            y: Building center Y coordinate
+        
+        Returns:
+            True if sunlight requirement is met
+        """
+        if self.use_mock_simulation:
+            return self._mock_sunlight_check(x, y)
+        
+        if self.sunlight_sim_result is None:
+            return True  # No simulation data, assume valid
+        
+        # Check all buildings for sunlight compliance
+        for idx, (bx, by) in enumerate(self.buildings):
+            grid = self._build_sunlight_grid(self.sunlight_sim_result)
+            
+            # Sample one row south of building
+            half_depth = BUILDING_DEPTH // 2
+            half_width = BUILDING_WIDTH // 2
+            south_y = max(0, by - half_depth - 1)
+            
+            for dx in range(-half_width, half_width):
+                x_idx = max(0, min(self.site_width - 1, bx + dx))
+                if grid[south_y, x_idx] < self.min_daylight:
+                    return False
+        
+        return True
 
 
 # Register the environment with Gymnasium

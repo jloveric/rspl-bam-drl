@@ -44,6 +44,7 @@ from stable_baselines3.common.callbacks import BaseCallback
 from torch.utils.tensorboard import SummaryWriter
 
 from envs.building_layout_env import BuildingLayoutEnv
+from envs.batched_vec_env import BatchedSunlightVecEnv, make_batched_vec_env
 # Import environment wrappers from separate module (required for SubprocVecEnv pickling)
 from rl.env_wrappers import EpisodeMonitorEnv, Phase2MonitorEnv, mask_fn
 
@@ -145,9 +146,11 @@ class TerminationCallback(BaseCallback):
         self.last_saved_best = 0
         self.tb_writer = tb_writer
         
-        # Scene configuration for obstacle rendering
+        # Scene configuration for obstacle rendering and site dimensions
         self.scene_path = scene_path
         self._cached_obstacles = None  # Loaded on first use
+        self._cached_site_width = 200   # Default, updated when scene is loaded
+        self._cached_site_height = 200  # Default, updated when scene is loaded
         self._render_simulator = None  # Cached simulator for rendering (to avoid repeated instantiation)
         
         # For incremental episode history saving
@@ -543,11 +546,13 @@ class TerminationCallback(BaseCallback):
             
             # Compute basic quality metrics
             # Distribution score (quadrant balance)
-            # Note: Using 100 = SITE_WIDTH/2 = SITE_HEIGHT/2 (200/2)
+            # Use cached site dimensions (default to 200 if not loaded yet)
+            half_w = self._cached_site_width // 2
+            half_h = self._cached_site_height // 2
             quadrant_counts = [0, 0, 0, 0]
             for (bx, by) in buildings:
-                qx = 1 if bx >= 100 else 0  # SITE_WIDTH // 2
-                qy = 1 if by >= 100 else 0  # SITE_HEIGHT // 2
+                qx = 1 if bx >= half_w else 0
+                qy = 1 if by >= half_h else 0
                 quadrant_counts[qx + 2 * qy] += 1
             
             mean_count = len(buildings) / 4
@@ -571,7 +576,7 @@ class TerminationCallback(BaseCallback):
             except Exception:
                 pass  # Already saved basic data, quality details are optional
             
-            # Save visualization
+            # Save visualization with correct site dimensions
             save_path = os.path.join(self.layouts_dir, f"best_{num_buildings}b_ep{episode}.png")
             visualize_layout_with_quality(
                 buildings=buildings,
@@ -581,6 +586,8 @@ class TerminationCallback(BaseCallback):
                 save_path=save_path,
                 title=f'NEW BEST: {len(buildings)} buildings (Episode {episode})',
                 show=False,
+                site_width=self._cached_site_width,
+                site_height=self._cached_site_height,
             )
             print(f"  🎨 Layout rendered: {save_path}")
             
@@ -588,7 +595,7 @@ class TerminationCallback(BaseCallback):
             print(f"  ⚠️ Failed to render layout: {e}")
     
     def _get_scene_obstacles(self):
-        """Load and cache obstacles from scene file."""
+        """Load and cache obstacles and site dimensions from scene file."""
         if self._cached_obstacles is not None:
             return self._cached_obstacles
         
@@ -597,8 +604,10 @@ class TerminationCallback(BaseCallback):
                 from utils.scene_loader import load_scene
                 scene = load_scene(self.scene_path)
                 self._cached_obstacles = scene.obstacles
+                self._cached_site_width = scene.site_width
+                self._cached_site_height = scene.site_height
             except Exception as e:
-                print(f"  ⚠️ Could not load scene obstacles: {e}")
+                print(f"  ⚠️ Could not load scene: {e}")
                 self._cached_obstacles = []
         else:
             self._cached_obstacles = []
@@ -616,11 +625,19 @@ class TerminationCallback(BaseCallback):
         # Check if we need to create or recreate the simulator
         if self._render_simulator is None:
             from envs.sunlight_wrapper import SunlightSimulator
-            self._render_simulator = SunlightSimulator(force_cpu=True, obstacles=obstacles)
+            self._render_simulator = SunlightSimulator(
+                force_cpu=True, obstacles=obstacles,
+                site_width=self._cached_site_width,
+                site_height=self._cached_site_height
+            )
         elif obstacles != self._cached_obstacles:
             # Obstacles changed - recreate simulator with new obstacles
             from envs.sunlight_wrapper import SunlightSimulator
-            self._render_simulator = SunlightSimulator(force_cpu=True, obstacles=obstacles)
+            self._render_simulator = SunlightSimulator(
+                force_cpu=True, obstacles=obstacles,
+                site_width=self._cached_site_width,
+                site_height=self._cached_site_height
+            )
         
         return self._render_simulator
     
@@ -938,9 +955,11 @@ class Phase2TerminationCallback(BaseCallback):
         self.tb_writer = tb_writer
         self.last_saved_quality = 0.0
         
-        # Scene configuration for obstacle rendering
+        # Scene configuration for obstacle rendering and site dimensions
         self.scene_path = scene_path
         self._cached_obstacles = None  # Loaded on first use
+        self._cached_site_width = 200   # Default, updated when scene is loaded
+        self._cached_site_height = 200  # Default, updated when scene is loaded
         self._render_simulator = None  # Cached simulator for rendering
         
         # For incremental episode history saving
@@ -1148,7 +1167,7 @@ class Phase2TerminationCallback(BaseCallback):
             except Exception as e:
                 print(f"  ⚠️ Could not compute sunlight grid: {e}")
             
-            # Save visualization
+            # Save visualization with correct site dimensions
             save_path = os.path.join(self.layouts_dir, f"best_q{quality:.4f}_ep{episode}.png")
             visualize_layout_with_quality(
                 buildings=buildings,
@@ -1158,6 +1177,8 @@ class Phase2TerminationCallback(BaseCallback):
                 save_path=save_path,
                 title=f'NEW BEST: Quality={quality:.4f} ({len(buildings)} buildings, Episode {episode})',
                 show=False,
+                site_width=self._cached_site_width,
+                site_height=self._cached_site_height,
             )
             print(f"  🎨 Layout rendered: {save_path}")
             
@@ -1175,16 +1196,24 @@ class Phase2TerminationCallback(BaseCallback):
         # Check if we need to create or recreate the simulator
         if self._render_simulator is None:
             from envs.sunlight_wrapper import SunlightSimulator
-            self._render_simulator = SunlightSimulator(force_cpu=True, obstacles=obstacles)
+            self._render_simulator = SunlightSimulator(
+                force_cpu=True, obstacles=obstacles,
+                site_width=self._cached_site_width,
+                site_height=self._cached_site_height
+            )
         elif obstacles != self._cached_obstacles:
             # Obstacles changed - recreate simulator with new obstacles
             from envs.sunlight_wrapper import SunlightSimulator
-            self._render_simulator = SunlightSimulator(force_cpu=True, obstacles=obstacles)
+            self._render_simulator = SunlightSimulator(
+                force_cpu=True, obstacles=obstacles,
+                site_width=self._cached_site_width,
+                site_height=self._cached_site_height
+            )
         
         return self._render_simulator
     
     def _get_scene_obstacles(self):
-        """Load and cache obstacles from scene file."""
+        """Load and cache obstacles and site dimensions from scene file."""
         if self._cached_obstacles is not None:
             return self._cached_obstacles
         
@@ -1193,8 +1222,10 @@ class Phase2TerminationCallback(BaseCallback):
                 from utils.scene_loader import load_scene
                 scene = load_scene(self.scene_path)
                 self._cached_obstacles = scene.obstacles
+                self._cached_site_width = scene.site_width
+                self._cached_site_height = scene.site_height
             except Exception as e:
-                print(f"  ⚠️ Could not load scene obstacles: {e}")
+                print(f"  ⚠️ Could not load scene: {e}")
                 self._cached_obstacles = []
         else:
             self._cached_obstacles = []
@@ -1393,34 +1424,33 @@ def _render_initial_scene(layouts_dir: str, scene_path: Optional[str], seed: int
     from envs.building_layout_env import BuildingLayoutEnv
     from envs.sunlight_wrapper import SunlightSimulator
     
-    # Load obstacles from scene
+    # Load scene configuration (obstacles and site dimensions)
     obstacles = []
+    site_width = 200   # Default
+    site_height = 200  # Default
+    scene_name = "empty"
     if scene_path:
         try:
             from utils.scene_loader import load_scene
             scene = load_scene(scene_path)
             obstacles = scene.obstacles
+            site_width = scene.site_width
+            site_height = scene.site_height
+            scene_name = scene.name
         except Exception:
             pass
     
     # Run real sunlight simulation with obstacles (no buildings)
     sunlight_grid = None
     try:
-        simulator = SunlightSimulator(force_cpu=True, obstacles=obstacles)
+        simulator = SunlightSimulator(
+            force_cpu=True, obstacles=obstacles,
+            site_width=site_width, site_height=site_height
+        )
         sunlight_matrix = simulator.get_sunlight_matrix([])  # No buildings
         sunlight_grid = np.clip(sunlight_matrix / 480.0, 0.0, 1.0)
     except Exception as e:
         print(f"  Warning: Could not compute initial sunlight: {e}")
-    
-    # Get scene name for title
-    scene_name = "empty"
-    if scene_path:
-        try:
-            from utils.scene_loader import load_scene
-            scene = load_scene(scene_path)
-            scene_name = scene.name
-        except Exception:
-            pass
     
     # Use the standard visualization function for consistency
     save_path = os.path.join(layouts_dir, "initial_scene.png")
@@ -1432,6 +1462,8 @@ def _render_initial_scene(layouts_dir: str, scene_path: Optional[str], seed: int
         save_path=save_path,
         title=f'Initial Scene: {scene_name} (0 buildings, {len(obstacles)} obstacles)',
         show=False,
+        site_width=site_width,
+        site_height=site_height,
     )
 
 
@@ -1588,6 +1620,8 @@ def main():
                         help='Number of PPO epochs per update (default: 4)')
     parser.add_argument('--multiproc', action='store_true',
                         help='Use SubprocVecEnv for true multiprocessing (recommended for many envs)')
+    parser.add_argument('--batched-simulation', action='store_true',
+                        help='Use BatchedSunlightVecEnv for batched GPU simulation (faster than DummyVecEnv)')
     parser.add_argument('--worker-gpus', type=str, default=None,
                         help='Comma-separated GPU IDs for workers (e.g., "1,2,3,4,5,6,7"). Learner uses GPU 0.')
     # Curriculum learning arguments (Phase 1)
@@ -1731,7 +1765,78 @@ def main():
     
     log_progress("Starting environment creation...")
     
-    if args.worker_gpus:
+    if args.batched_simulation:
+        # Batched simulation mode: use BatchedSunlightVecEnv for efficient GPU batching
+        
+        if args.worker_gpus:
+            # Multi-GPU batched simulation: each GPU runs its own BatchedSunlightVecEnv
+            worker_gpu_ids = [int(g) for g in args.worker_gpus.split(',')]
+            n_gpus = len(worker_gpu_ids)
+            envs_per_gpu = args.n_envs // n_gpus
+            remainder = args.n_envs % n_gpus
+            
+            log_progress(f"Multi-GPU Batched Simulation: {n_gpus} GPUs, {args.n_envs} total environments")
+            log_progress(f"Distribution: {envs_per_gpu} envs/GPU" + 
+                         (f" (+1 for first {remainder} GPUs)" if remainder else ""))
+            log_progress("Each GPU batches its environments into ONE kernel call!")
+            
+            # Import the multi-GPU batched vec env
+            from envs.batched_vec_env import MultiGPUBatchedVecEnv
+            
+            # Calculate environments per GPU
+            gpu_env_counts = []
+            for gpu_idx in range(n_gpus):
+                n_envs_this_gpu = envs_per_gpu + (1 if gpu_idx < remainder else 0)
+                gpu_env_counts.append(n_envs_this_gpu)
+            
+            log_progress(f"Creating MultiGPUBatchedVecEnv...")
+            vec_env = MultiGPUBatchedVecEnv(
+                gpu_ids=worker_gpu_ids,
+                envs_per_gpu=gpu_env_counts,
+                scene_path=args.scene,
+                phase2=is_phase2,
+                max_buildings=args.max_buildings,
+                base_seed=args.seed,
+            )
+            log_progress(f"MultiGPUBatchedVecEnv created: {n_gpus} GPUs × ~{envs_per_gpu} envs = {vec_env.num_envs} total")
+            
+        else:
+            # Single-GPU batched simulation
+            log_progress(f"Creating BatchedSunlightVecEnv with {args.n_envs} environments...")
+            log_progress("This batches all sunlight simulations into ONE GPU call for efficiency!")
+            
+            # Create environments with deferred simulation
+            def make_deferred_env():
+                """Create environment with deferred simulation for batched execution."""
+                if is_phase2:
+                    env = Phase2MonitorEnv(
+                        use_mock_simulation=False,
+                        max_buildings=args.max_buildings,
+                        remain_threshold=0.001,
+                        force_cpu=False,
+                        scene_path=args.scene,
+                        deferred_simulation=True,
+                    )
+                else:
+                    env = EpisodeMonitorEnv(
+                        use_mock_simulation=False,
+                        max_buildings=None,
+                        remain_threshold=0.001,
+                        force_cpu=False,
+                        scene_path=args.scene,
+                        deferred_simulation=True,
+                    )
+                return env
+            
+            # Create the batched vec env
+            envs = [make_deferred_env() for _ in range(args.n_envs)]
+            for i, env in enumerate(envs):
+                env.reset(seed=args.seed + i)
+            
+            vec_env = BatchedSunlightVecEnv(envs, device='cuda')
+            log_progress(f"BatchedSunlightVecEnv created with {vec_env.num_envs} environments")
+        
+    elif args.worker_gpus:
         # Multi-GPU mode: distribute environments across GPUs
         worker_gpu_ids = [int(g) for g in args.worker_gpus.split(',')]
         n_gpus = len(worker_gpu_ids)

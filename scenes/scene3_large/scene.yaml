@@ -1,0 +1,18 @@
+# Scene 3: Large Empty Site (400x400)
+# =============================================================================
+# Large test scene for validating per-scene configurable map sizes.
+# Used for testing:
+#   - Neural network compatibility with different observation sizes
+#   - Action space scaling (from ~31K to ~143K actions)
+#   - High-density building layout optimization
+# =============================================================================
+
+name: "large_empty"
+description: "Large 400x400m site for high-density layout testing and map size validation"
+
+# Site dimensions (meters) - 4x area compared to default 200x200
+site:
+  width: 400    # East-West dimension (2x default)
+  height: 400   # North-South dimension (2x default)
+
+obstacles: []

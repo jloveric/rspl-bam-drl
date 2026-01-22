@@ -6,6 +6,7 @@ import random
 import sys
 from pathlib import Path
 from typing import List, Tuple, Dict, Any, Optional, TYPE_CHECKING
+from contextlib import nullcontext
 import time
 import json
 
@@ -15,12 +16,19 @@ if TYPE_CHECKING:
 
 
 class SunlightAnalyzer:
-    def __init__(self, config_path: str = "config.yaml", force_cpu: bool = False):
+    def __init__(self, config_path: str = "config.yaml", force_cpu: bool = False,
+                 grid_size_override: Optional[int] = None,
+                 cuda_stream: Optional[torch.cuda.Stream] = None):
         """初始化日照分析器
         
         Args:
             config_path: Path to config file
             force_cpu: If True, force CPU computation (for multiprocessing workers)
+            grid_size_override: If provided, overrides the grid size from config.
+                               Use this to support different site dimensions per scene.
+            cuda_stream: Optional CUDA stream for parallel execution. If provided,
+                        all GPU operations will use this stream, allowing multiple
+                        analyzers to run concurrently on the same GPU.
         """
         # 加载配置
         with open(config_path, 'r', encoding='utf-8') as f:
@@ -35,8 +43,14 @@ class SunlightAnalyzer:
         # 使用单精度计算和存储
         self.dtype = torch.float32
         
-        # 预计算地面网格点
-        self.grid_size = self.config['grid']['size']
+        # CUDA stream for parallel execution
+        # If not provided, create a new stream for this analyzer
+        self.cuda_stream = cuda_stream
+        if self.cuda_stream is None and self.device.type == 'cuda':
+            self.cuda_stream = torch.cuda.Stream(device=self.device)
+        
+        # 预计算地面网格点 (use override if provided, else config value)
+        self.grid_size = grid_size_override if grid_size_override is not None else self.config['grid']['size']
         self.ground_points = self._create_ground_grid()
         
         # 加载射线方向
@@ -309,7 +323,8 @@ class SunlightAnalyzer:
     def analyze(self, building_positions: List[Tuple[int, int]], 
                rotations: Optional[List[float]] = None,
                obstacles: Optional[List['Obstacle']] = None,
-               quiet: bool = False) -> List[int]:
+               quiet: bool = False,
+               non_blocking: bool = False) -> List[int]:
         """
         分析建筑群的日照影响 (Analyze sunlight impact of building group)
         
@@ -318,10 +333,23 @@ class SunlightAnalyzer:
             rotations: Optional list of rotation angles for each building
             obstacles: Optional list of Obstacle objects that also cast shadows
             quiet: If True, suppress progress output
+            non_blocking: If True, don't synchronize at end (for parallel execution)
         
         Returns:
             List of visible ray counts for each ground point
         """
+        # Use CUDA stream for parallel execution if available
+        stream_context = torch.cuda.stream(self.cuda_stream) if self.cuda_stream else nullcontext()
+        
+        with stream_context:
+            return self._analyze_impl(building_positions, rotations, obstacles, quiet, non_blocking)
+    
+    def _analyze_impl(self, building_positions: List[Tuple[int, int]], 
+                     rotations: Optional[List[float]] = None,
+                     obstacles: Optional[List['Obstacle']] = None,
+                     quiet: bool = False,
+                     non_blocking: bool = False) -> List[int]:
+        """Internal implementation of analyze (runs within stream context)."""
         num_buildings = len(building_positions)
         num_obstacles = len(obstacles) if obstacles else 0
         num_points = self.ground_points.shape[0]
@@ -415,8 +443,10 @@ class SunlightAnalyzer:
             # Clean up batch tensors
             del batch_points, ray_origins, ray_dirs, ray_hits, ray_hits_reshaped, visible_counts
             
-            # Periodic GPU memory cleanup every 10 batches
-            if self.device.type == 'cuda' and (start_idx // batch_size) % 10 == 0:
+            # Periodic GPU memory cleanup - REDUCED FREQUENCY
+            # empty_cache() is expensive (forces GPU sync), only call every 50 batches
+            # With batch_size=4000, a 400x400 map has ~40 batches, so this rarely triggers
+            if self.device.type == 'cuda' and (start_idx // batch_size) % 50 == 0:
                 torch.cuda.empty_cache()
             
             # 进度显示
@@ -430,15 +460,24 @@ class SunlightAnalyzer:
         # Clean up all triangles tensor
         del all_triangles
         
+        # Synchronize stream if not in non-blocking mode
+        if not non_blocking and self.cuda_stream is not None:
+            self.cuda_stream.synchronize()
+        
         # 转换为列表并返回
         visible_counts_list = results.cpu().numpy().tolist()
         
         # Final GPU memory cleanup
         del results
-        if self.device.type == 'cuda':
+        if self.device.type == 'cuda' and not non_blocking:
             torch.cuda.empty_cache()
         
         return visible_counts_list
+    
+    def synchronize(self):
+        """Synchronize the CUDA stream (wait for all operations to complete)."""
+        if self.cuda_stream is not None:
+            self.cuda_stream.synchronize()
     
     def benchmark(self, num_runs: int = 100, seed: int = 42) -> Dict[str, float]:
         """性能基准测试

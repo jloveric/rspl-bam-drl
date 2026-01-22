@@ -20,9 +20,10 @@ try:
     from envs.building_layout_env import (
         BuildingLayoutEnv,
         BUILDING_WIDTH, BUILDING_DEPTH, BUILDING_HEIGHT,
-        SITE_WIDTH, SITE_HEIGHT,
-        VALID_X_MIN, VALID_X_MAX, VALID_Y_MIN, VALID_Y_MAX,
-        NUM_VALID_X, NUM_VALID_Y, TOTAL_ACTIONS,
+        DEFAULT_SITE_WIDTH, DEFAULT_SITE_HEIGHT,
+        compute_valid_x_min, compute_valid_x_max,
+        compute_valid_y_min, compute_valid_y_max,
+        compute_action_space_size,
         MIN_SPACING_EW, MIN_SPACING_NS,
     )
     from envs.sunlight_wrapper import SunlightSimulator
@@ -44,20 +45,29 @@ if BUILDING_DEPTH != 15:
 if BUILDING_HEIGHT != 54:
     print(f"  [FAIL] BUILDING_HEIGHT should be 54, got {BUILDING_HEIGHT}")
     constants_ok = False
-if SITE_WIDTH != 200:
-    print(f"  [FAIL] SITE_WIDTH should be 200, got {SITE_WIDTH}")
+if DEFAULT_SITE_WIDTH != 200:
+    print(f"  [FAIL] DEFAULT_SITE_WIDTH should be 200, got {DEFAULT_SITE_WIDTH}")
     constants_ok = False
-if SITE_HEIGHT != 200:
-    print(f"  [FAIL] SITE_HEIGHT should be 200, got {SITE_HEIGHT}")
+if DEFAULT_SITE_HEIGHT != 200:
+    print(f"  [FAIL] DEFAULT_SITE_HEIGHT should be 200, got {DEFAULT_SITE_HEIGHT}")
     constants_ok = False
 
 if constants_ok:
     print("  [PASS] All fixed constants verified")
     print(f"         Building: {BUILDING_WIDTH}m x {BUILDING_DEPTH}m x {BUILDING_HEIGHT}m")
-    print(f"         Site: {SITE_WIDTH}m x {SITE_HEIGHT}m")
+    print(f"         Default Site: {DEFAULT_SITE_WIDTH}m x {DEFAULT_SITE_HEIGHT}m")
 
-# Test 3: Verify action space dimensions
+# Test 3: Verify action space dimensions (using helper functions)
 print("\n[Test 3] Verifying action space dimensions...")
+# For default 200x200 site
+VALID_X_MIN = compute_valid_x_min()  # 15
+VALID_X_MAX = compute_valid_x_max(DEFAULT_SITE_WIDTH)  # 185
+VALID_Y_MIN = compute_valid_y_min()  # 8
+VALID_Y_MAX = compute_valid_y_max(DEFAULT_SITE_HEIGHT)  # 192
+NUM_VALID_X = VALID_X_MAX - VALID_X_MIN + 1  # 171
+NUM_VALID_Y = VALID_Y_MAX - VALID_Y_MIN + 1  # 185
+TOTAL_ACTIONS = compute_action_space_size(DEFAULT_SITE_WIDTH, DEFAULT_SITE_HEIGHT)
+
 expected_x_range = 171  # [15, 185] inclusive
 expected_y_range = 185  # [8, 192] inclusive
 expected_actions = expected_x_range * expected_y_range  # 31,635
@@ -69,6 +79,19 @@ if NUM_VALID_X == expected_x_range and NUM_VALID_Y == expected_y_range:
 else:
     print(f"  [FAIL] Expected {expected_x_range}x{expected_y_range}={expected_actions} actions")
     print(f"         Got {NUM_VALID_X}x{NUM_VALID_Y}={TOTAL_ACTIONS}")
+
+# Also verify for 400x400 site
+VALID_X_MAX_400 = compute_valid_x_max(400)  # 385
+VALID_Y_MAX_400 = compute_valid_y_max(400)  # 392
+NUM_VALID_X_400 = VALID_X_MAX_400 - VALID_X_MIN + 1  # 371
+NUM_VALID_Y_400 = VALID_Y_MAX_400 - VALID_Y_MIN + 1  # 385
+TOTAL_ACTIONS_400 = compute_action_space_size(400, 400)
+expected_actions_400 = 371 * 385  # 142,835
+
+if TOTAL_ACTIONS_400 == expected_actions_400:
+    print(f"  [PASS] 400x400 site: {TOTAL_ACTIONS_400} actions (expected {expected_actions_400})")
+else:
+    print(f"  [FAIL] 400x400 site: expected {expected_actions_400}, got {TOTAL_ACTIONS_400}")
 
 # Test 4: Verify spacing constraints
 print("\n[Test 4] Verifying spacing constraints...")
@@ -106,17 +129,21 @@ try:
     print(f"  [PASS] Reset successful")
     print(f"         Observation shape: {obs.shape}")
     print(f"         Info: {info}")
-    assert obs.shape == (4, 200, 200), f"Wrong observation shape: {obs.shape}"
+    # Observation shape should match environment's site dimensions
+    expected_shape = (4, env.site_height, env.site_width)
+    assert obs.shape == expected_shape, f"Wrong observation shape: {obs.shape}, expected {expected_shape}"
 except Exception as e:
     print(f"  [FAIL] Reset failed: {e}")
 
 # Test 7: Test action-to-coordinate mapping
 print("\n[Test 7] Testing action-to-coordinate mapping...")
+# Use environment's total_actions for last action test
+env_total_actions = env.total_actions
 test_cases = [
     (0, (15, 8)),           # First action -> first valid coordinate
     (170, (185, 8)),        # Last x at first y
     (171, (15, 9)),         # First x at second y
-    (TOTAL_ACTIONS - 1, (185, 192)),  # Last action
+    (env_total_actions - 1, (env.valid_x_max, env.valid_y_max)),  # Last action
 ]
 mapping_ok = True
 for action, expected_coord in test_cases:
@@ -258,8 +285,8 @@ print("\n[Test 13] Testing CNN feature extractor...")
 try:
     import torch
     
-    # Create a dummy observation
-    dummy_obs = torch.zeros(1, 4, 200, 200)
+    # Create a dummy observation matching the environment's observation space
+    dummy_obs = torch.zeros(1, *env.observation_space.shape)  # (1, 4, site_height, site_width)
     
     # Test CustomCNN
     cnn = CustomCNN(env.observation_space, features_dim=256)
@@ -394,8 +421,62 @@ except Exception as e:
     import traceback
     traceback.print_exc()
 
-# Test 16: Test visualization with REAL Grasshopper simulation (if available)
-print("\n[Test 16] Testing real simulation visualization...")
+# Test 16: Test environment with 400x400 scene (per-scene configurable map size)
+print("\n[Test 16] Testing 400x400 scene (per-scene configurable map size)...")
+try:
+    from pathlib import Path
+    
+    # Find the scene file
+    scene_path = Path("scenes/scene3_large/scene.yaml")
+    if not scene_path.exists():
+        # Try relative to project root
+        scene_path = Path(__file__).parent.parent / "scenes/scene3_large/scene.yaml"
+    
+    if scene_path.exists():
+        env_400 = BuildingLayoutEnv(
+            max_buildings=20,
+            min_daylight=120.0,
+            use_mock_simulation=True,
+            scene_path=str(scene_path),
+        )
+        
+        obs_400, info_400 = env_400.reset(seed=42)
+        
+        # Verify dimensions
+        assert env_400.site_width == 400, f"Expected site_width=400, got {env_400.site_width}"
+        assert env_400.site_height == 400, f"Expected site_height=400, got {env_400.site_height}"
+        assert obs_400.shape == (4, 400, 400), f"Expected obs shape (4, 400, 400), got {obs_400.shape}"
+        
+        # Verify action space
+        expected_actions_400 = 371 * 385  # 142,835
+        assert env_400.total_actions == expected_actions_400, \
+            f"Expected {expected_actions_400} actions, got {env_400.total_actions}"
+        assert env_400.action_space.n == expected_actions_400, \
+            f"Action space mismatch: {env_400.action_space.n}"
+        
+        # Test that CNN works with 400x400 input
+        import torch
+        dummy_obs_400 = torch.zeros(1, 4, 400, 400)
+        cnn_400 = CustomCNN(env_400.observation_space, features_dim=256)
+        output_400 = cnn_400(dummy_obs_400)
+        assert output_400.shape == (1, 256), f"CNN output wrong shape: {output_400.shape}"
+        
+        print(f"  [PASS] 400x400 environment created successfully")
+        print(f"         Site dimensions: {env_400.site_width}m x {env_400.site_height}m")
+        print(f"         Observation shape: {obs_400.shape}")
+        print(f"         Action space: {env_400.action_space.n} actions")
+        print(f"         CNN output shape: {output_400.shape}")
+        
+        env_400.close()
+    else:
+        print(f"  [SKIP] Scene file not found: {scene_path}")
+except Exception as e:
+    print(f"  [FAIL] 400x400 scene test failed: {e}")
+    import traceback
+    traceback.print_exc()
+
+# Test 17: Test visualization with REAL Grasshopper simulation (if available)
+print("\n[Test 17] Testing real simulation visualization...")
 print("  This test requires Grasshopper to be running with simulate.gh")
 print("  Skipping by default. To run manually:")
 print("    1. Start Grasshopper with simulate.gh")

@@ -35,8 +35,6 @@ from envs.building_layout_env import BuildingLayoutEnv
 # =============================================================================
 BUILDING_WIDTH = 30
 BUILDING_DEPTH = 15
-SITE_WIDTH = 200
-SITE_HEIGHT = 200
 
 
 def render_scene_layout(scene: Scene, save_path: str):
@@ -44,6 +42,11 @@ def render_scene_layout(scene: Scene, save_path: str):
     Render a simple layout image showing just obstacles and site boundary.
     No sunlight simulation, no heatmap - just the geometric layout.
     """
+    # Use scene dimensions (per-scene configurable)
+    site_width = scene.site_width
+    site_height = scene.site_height
+    
+    # Keep figure size consistent for readable fonts
     fig, ax = plt.subplots(1, 1, figsize=(10, 10))
     
     # Background
@@ -51,7 +54,7 @@ def render_scene_layout(scene: Scene, save_path: str):
     
     # Site boundary
     site_rect = Rectangle(
-        (0, 0), SITE_WIDTH, SITE_HEIGHT,
+        (0, 0), site_width, site_height,
         linewidth=2, edgecolor='black', facecolor='none',
     )
     ax.add_patch(site_rect)
@@ -81,8 +84,8 @@ def render_scene_layout(scene: Scene, save_path: str):
             bbox=dict(boxstyle='round,pad=0.2', facecolor='#404040', alpha=0.8),
         )
     
-    ax.set_xlim(-5, SITE_WIDTH + 5)
-    ax.set_ylim(-5, SITE_HEIGHT + 5)
+    ax.set_xlim(0, site_width)
+    ax.set_ylim(0, site_height)
     ax.set_aspect('equal')
     ax.set_xlabel('X (East-West) [m]', fontsize=11)
     ax.set_ylabel('Y (North-South) [m]', fontsize=11)
@@ -139,6 +142,11 @@ def _render_with_quality_style(scene: Scene, sunlight_map: np.ndarray, save_path
     """
     Render scene in the exact style of visualize_layout_with_quality() from training script.
     """
+    # Use scene dimensions (per-scene configurable)
+    site_width = scene.site_width
+    site_height = scene.site_height
+    
+    # Keep figure size consistent for readable fonts
     figsize = (13, 10)
     
     # Create figure with GridSpec: main plot (left) + narrow info panel (right)
@@ -170,7 +178,7 @@ def _render_with_quality_style(scene: Scene, sunlight_map: np.ndarray, save_path
     ax_main.imshow(
         display_sunlight,
         origin='lower',
-        extent=[0, SITE_WIDTH, 0, SITE_HEIGHT],
+        extent=[0, site_width, 0, site_height],
         cmap=cmap_sunlight,
         alpha=0.85,
         vmin=0,
@@ -179,14 +187,14 @@ def _render_with_quality_style(scene: Scene, sunlight_map: np.ndarray, save_path
     
     # Site boundary
     site_rect = Rectangle(
-        (0, 0), SITE_WIDTH, SITE_HEIGHT,
+        (0, 0), site_width, site_height,
         linewidth=2, edgecolor='white', facecolor='none',
     )
     ax_main.add_patch(site_rect)
     
     # Plot quadrant divisions
-    ax_main.axhline(y=SITE_HEIGHT/2, color='white', linestyle=':', alpha=0.3, linewidth=1)
-    ax_main.axvline(x=SITE_WIDTH/2, color='white', linestyle=':', alpha=0.3, linewidth=1)
+    ax_main.axhline(y=site_height/2, color='white', linestyle=':', alpha=0.3, linewidth=1)
+    ax_main.axvline(x=site_width/2, color='white', linestyle=':', alpha=0.3, linewidth=1)
     
     # Draw obstacles in gray
     for obs in scene.obstacles:
@@ -213,8 +221,8 @@ def _render_with_quality_style(scene: Scene, sunlight_map: np.ndarray, save_path
             bbox=dict(boxstyle='round,pad=0.15', facecolor='#404040', alpha=0.8),
         )
     
-    ax_main.set_xlim(-5, SITE_WIDTH + 5)
-    ax_main.set_ylim(-5, SITE_HEIGHT + 5)
+    ax_main.set_xlim(0, site_width)
+    ax_main.set_ylim(0, site_height)
     ax_main.set_aspect('equal')
     ax_main.set_xlabel('X (East-West) [m]', fontsize=11, color='#333')
     ax_main.set_ylabel('Y (North-South) [m]', fontsize=11, color='#333')
@@ -260,7 +268,7 @@ def _render_with_quality_style(scene: Scene, sunlight_map: np.ndarray, save_path
     
     # Count valid positions
     valid_positions = np.sum(valid_mask)
-    total_positions = SITE_WIDTH * SITE_HEIGHT
+    total_positions = site_width * site_height
     
     info_text = (
         f"Name: {scene.name}\n"
@@ -321,6 +329,7 @@ def main():
         # Load scene
         scene = load_scene(str(scene_yaml))
         print(f"  Scene: {scene.name}")
+        print(f"  Size: {scene.site_width}x{scene.site_height}m")
         print(f"  Obstacles: {len(scene.obstacles)}")
         
         # Remove old scene.png if it exists
