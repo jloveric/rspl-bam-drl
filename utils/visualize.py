@@ -11,6 +11,7 @@ import matplotlib.pyplot as plt
 from matplotlib.patches import Rectangle, FancyBboxPatch
 from matplotlib.collections import PatchCollection
 import matplotlib.colors as mcolors
+from matplotlib.colors import LinearSegmentedColormap, Normalize
 
 
 # =============================================================================
@@ -22,6 +23,54 @@ BUILDING_DEPTH = 15      # North-South dimension in meters
 # Default site dimensions (can be overridden per-scene)
 DEFAULT_SITE_WIDTH = 200   # Site width in meters
 DEFAULT_SITE_HEIGHT = 200  # Site height in meters
+# =============================================================================
+
+# =============================================================================
+# SUNLIGHT COLORMAP DEFINITION
+# =============================================================================
+# Gradient colors at hour boundaries:
+# 0h: Red, 1h: Yellow, 2h: Green, 3h: Cyan,
+# 4h: Blue, 5h: Magenta, 6h: White, 7h+: Gray
+# Colors smoothly transition between these anchor points.
+SUNLIGHT_COLORS = [
+    '#ff0000',  # 0h: Red (R)
+    '#ffff00',  # 1h: Yellow (Y)
+    '#00ff00',  # 2h: Green (G)
+    '#00ffff',  # 3h: Cyan (C)
+    '#0000ff',  # 4h: Blue (B)
+    '#ff00ff',  # 5h: Magenta (M)
+    '#ffffff',  # 6h: White
+    '#808080',  # 7h: Gray
+    '#808080',  # 8h: Gray (same as 7h for end)
+]
+# Boundaries in minutes (0, 60, 120, 180, 240, 300, 360, 420, 480)
+SUNLIGHT_BOUNDARIES_MINUTES = [0, 60, 120, 180, 240, 300, 360, 420, 480]
+# Boundaries in hours for labels
+SUNLIGHT_HOUR_LABELS = ['0', '1', '2', '3', '4', '5', '6', '7', '8']
+
+
+def get_sunlight_cmap_and_norm():
+    """
+    Get the gradient sunlight colormap and normalizer.
+    
+    Returns:
+        Tuple of (LinearSegmentedColormap, Normalize) for sunlight visualization.
+        The colormap creates smooth gradients between hour boundaries:
+        - 0h: Red -> 1h: Yellow -> 2h: Green -> 3h: Cyan
+        - 4h: Blue -> 5h: Magenta -> 6h: White -> 7h+: Gray
+    """
+    # Create color positions normalized to 0-1 (480 minutes = 1.0)
+    positions = [m / 480.0 for m in SUNLIGHT_BOUNDARIES_MINUTES]
+    
+    # Create LinearSegmentedColormap with gradient between colors
+    cmap = LinearSegmentedColormap.from_list(
+        'SunlightGradient',
+        list(zip(positions, SUNLIGHT_COLORS)),
+    )
+    
+    # Normalize to 0-480 minutes range
+    norm = Normalize(vmin=0, vmax=480)
+    return cmap, norm
 # =============================================================================
 
 
@@ -446,43 +495,32 @@ def visualize_placement_with_sunlight(
     ax1.grid(True, alpha=0.3)
     
     # ==========================================================================
-    # Right Panel: Sunlight Heatmap (invalid areas shown in black)
+    # Right Panel: Sunlight Heatmap with discrete color bands
     # ==========================================================================
     ax2 = axes[1]
     
     # Sunlight duration range: 0 to 480 minutes (input is normalized 0-1)
-    # Areas with < 120 minutes (invalid for building placement) shown in BLACK
-    # Threshold: 120/480 = 0.25 in normalized space
-    from matplotlib.colors import LinearSegmentedColormap
+    # Use discrete color bands based on hour ranges
+    # Get the discrete colormap and norm
+    cmap_sunlight, norm_sunlight = get_sunlight_cmap_and_norm()
     
-    # Create colormap: black (invalid) -> purple -> blue -> green -> yellow (high sunlight)
-    colors_sunlight = ['black', 'darkviolet', 'blue', 'green', 'yellow', 'orange']
-    cmap_sunlight = LinearSegmentedColormap.from_list('SunlightInvalid', colors_sunlight)
-    
-    # Create display array: invalid areas (< 120 min) = 0 (black), valid areas scaled
-    # Input sunlight_grid is normalized 0-1 (where 1.0 = 480 minutes)
-    display_grid = np.zeros_like(sunlight_grid)
-    valid_mask = sunlight_grid >= 0.25  # 120/480 = 0.25 in normalized space
-    # Invalid areas stay at 0 (black)
-    # Valid areas (>= 0.25 normalized) scaled from 0.17 to 1.0
-    display_grid[valid_mask] = 0.17 + 0.83 * (sunlight_grid[valid_mask] - 0.25) / (1.0 - 0.25)
-    display_grid = np.clip(display_grid, 0, 1)
+    # Convert normalized sunlight grid to minutes for proper color mapping
+    sunlight_minutes = sunlight_grid * 480.0
     
     im = ax2.imshow(
-        display_grid,
+        sunlight_minutes,
         origin='lower',
         extent=[0, site_width, 0, site_height],
         cmap=cmap_sunlight,
-        vmin=0,
-        vmax=1,
+        norm=norm_sunlight,
         aspect='equal',
     )
     
-    # Add colorbar with proper labels
+    # Add colorbar with hour labels
     cbar = plt.colorbar(im, ax=ax2, shrink=0.8, pad=0.02)
-    cbar.set_label('Sunlight Duration (minutes)', fontsize=11)
-    cbar.set_ticks([0, 0.17, 0.45, 0.72, 1.0])
-    cbar.set_ticklabels(['<120\n(invalid)', '120', '240', '360', '480'])
+    cbar.set_label('Sunlight Duration (hours)', fontsize=11)
+    cbar.set_ticks(SUNLIGHT_BOUNDARIES_MINUTES)
+    cbar.set_ticklabels(SUNLIGHT_HOUR_LABELS)
     
     # Overlay building outlines on sunlight map
     for idx, (cx, cy) in enumerate(buildings):
@@ -579,7 +617,6 @@ def visualize_layout_with_quality(
         Matplotlib figure if show=False, else None
     """
     from matplotlib.gridspec import GridSpec
-    from matplotlib.colors import LinearSegmentedColormap
     import matplotlib.cm as cm
     
     # Create figure with GridSpec: main plot (left) + narrow info panel (right)
@@ -593,30 +630,20 @@ def visualize_layout_with_quality(
     # Main Plot (Left): Building Layout with Sunlight Heatmap
     # ==========================================================================
     
-    # Colormap for sunlight: black (invalid) -> purple -> blue -> green -> yellow
-    colors_sunlight = ['#1a1a2e', '#4a148c', '#1565c0', '#2e7d32', '#f9a825', '#ff6f00']
-    cmap_sunlight = LinearSegmentedColormap.from_list('Sunlight', colors_sunlight)
+    # Get discrete colormap and norm for sunlight hours
+    cmap_sunlight, norm_sunlight = get_sunlight_cmap_and_norm()
     
     if sunlight_map is not None:
         # Convert to minutes (480 is max based on config)
         sunlight_minutes = sunlight_map * 480.0
         
-        # Create display array: invalid areas (< 120 min) = 0, valid areas scaled
-        display_sunlight = np.zeros_like(sunlight_minutes)
-        valid_mask = sunlight_minutes >= 120.0
-        # Invalid areas (< 120 min) stay at 0 (black/dark)
-        # Valid areas (>= 120 min) are scaled from 0.15 to 1.0
-        display_sunlight[valid_mask] = 0.15 + 0.85 * (sunlight_minutes[valid_mask] - 120) / (480 - 120)
-        display_sunlight = np.clip(display_sunlight, 0, 1)
-        
         ax_main.imshow(
-            display_sunlight,
+            sunlight_minutes,
             origin='lower',
             extent=[0, site_width, 0, site_height],
             cmap=cmap_sunlight,
+            norm=norm_sunlight,
             alpha=0.85,
-            vmin=0,
-            vmax=1,
         )
     else:
         ax_main.set_facecolor('#2a2a3a')
@@ -715,18 +742,14 @@ def visualize_layout_with_quality(
     ax_info.axis('off')
     
     # --- Sunlight Colorbar ---
-    # Create a vertical colorbar manually (fills most of the narrow info panel width)
+    # Create a vertical colorbar manually with gradient colors
     cbar_left = 0.0
     cbar_width = 0.40
     cbar_bottom = 0.55
     cbar_height = 0.40
     
-    # Draw colorbar gradient matching actual data mapping:
-    # - Bottom 15% (0-38 in pixel space) = solid black (invalid <120 min)
-    # - Upper 85% (38-255) = color gradient (120-480 min)
-    gradient = np.zeros((256, 1))
-    gradient[:38] = 0.0  # Invalid region: solid black
-    gradient[38:] = np.linspace(0.15, 1.0, 256 - 38).reshape(-1, 1)  # Valid region: gradient
+    # Draw colorbar with smooth gradient (0-480 minutes)
+    gradient = np.linspace(0, 480, 256).reshape(-1, 1)
     
     cbar_ax = fig.add_axes([
         ax_info.get_position().x0 + cbar_left * ax_info.get_position().width,
@@ -734,13 +757,15 @@ def visualize_layout_with_quality(
         cbar_width * ax_info.get_position().width,
         cbar_height * ax_info.get_position().height
     ])
-    cbar_ax.imshow(gradient, aspect='auto', cmap=cmap_sunlight, origin='lower', vmin=0, vmax=1)
+    cbar_ax.imshow(gradient, aspect='auto', cmap=cmap_sunlight, norm=norm_sunlight, origin='lower')
     cbar_ax.set_xticks([])
-    # Tick positions: 19=middle of black region, 38=120, 110=240, 183=360, 255=480
-    cbar_ax.set_yticks([19, 38, 110, 183, 255])
-    cbar_ax.set_yticklabels(['<120\n(invalid)', '120', '240', '360', '480'], fontsize=9)
+    # Tick positions at hour boundaries (0-8 hours)
+    # Map to pixel positions: 0 min -> 0, 60 min -> 32, ..., 480 min -> 256
+    tick_positions = [int(h * 256 / 480) for h in SUNLIGHT_BOUNDARIES_MINUTES]
+    cbar_ax.set_yticks(tick_positions)
+    cbar_ax.set_yticklabels(SUNLIGHT_HOUR_LABELS, fontsize=9)
     cbar_ax.yaxis.tick_right()
-    cbar_ax.set_title('Sunlight\n(minutes)', fontsize=10, fontweight='bold', pad=8)
+    cbar_ax.set_title('Sunlight\n(hours)', fontsize=10, fontweight='bold', pad=8)
     
     # --- Quality Metrics ---
     combined = quality_details.get('combined_score', 0)

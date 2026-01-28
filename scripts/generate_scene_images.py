@@ -24,10 +24,15 @@ matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 from matplotlib.patches import Rectangle, FancyBboxPatch
 from matplotlib.gridspec import GridSpec
-from matplotlib.colors import LinearSegmentedColormap
 
 from utils.scene_loader import load_scene, Scene
+from utils.visualize import (
+    get_sunlight_cmap_and_norm,
+    SUNLIGHT_BOUNDARIES_MINUTES,
+    SUNLIGHT_HOUR_LABELS,
+)
 from envs.building_layout_env import BuildingLayoutEnv
+from simulator.batched_sunlight import BatchedSunlightAnalyzer
 
 
 # =============================================================================
@@ -98,41 +103,46 @@ def render_scene_layout(scene: Scene, save_path: str):
     print(f"  Saved: {save_path}")
 
 
-def render_scene_simulation(scene: Scene, save_path: str):
+def render_scene_simulation(scene: Scene, save_path: str, use_shadow_projection: bool = True):
     """
     Render the scene in the EXACT style of visualize_layout_with_quality()
     from the training script. This creates:
     - Left panel: Sunlight heatmap with obstacles
     - Right panel: Narrow info panel with colorbar and scene details
-    """
-    # Create environment with real sunlight simulation to get the sunlight grid
-    scene_path = None
-    for folder in Path("scenes").iterdir():
-        if folder.is_dir():
-            yaml_file = folder / "scene.yaml"
-            if yaml_file.exists():
-                loaded = load_scene(str(yaml_file))
-                if loaded.name == scene.name:
-                    scene_path = str(yaml_file)
-                    break
     
-    if scene_path is None:
-        print(f"  WARNING: Could not find scene path for {scene.name}")
-        return
+    Args:
+        scene: Scene configuration
+        save_path: Path to save the image
+        use_shadow_projection: If True, use fast shadow projection algorithm (default)
+    """
+    # Use scene dimensions
+    site_width = scene.site_width
+    site_height = scene.site_height
+    grid_size = max(site_width, site_height)
     
     print(f"  Running sunlight simulation for {scene.name}...")
-    env = BuildingLayoutEnv(
-        use_mock_simulation=False,
-        scene_path=scene_path,
-        force_cpu=True,
-        render_mode='rgb_array'
+    print(f"    Mode: {'Shadow Projection (fast)' if use_shadow_projection else 'Ray-Tracing'}")
+    
+    # Create batched analyzer with scene obstacles
+    analyzer = BatchedSunlightAnalyzer(
+        n_envs=1,
+        grid_size=grid_size,
+        device='cuda',
+        obstacles=scene.obstacles,
     )
-    obs, info = env.reset()
     
-    # Get the sunlight grid (normalized 0-1, where 1 = 480 minutes)
-    sunlight_grid = env.sunlight_grid.copy()
+    # Run simulation with no buildings (empty scene)
+    all_buildings = [[]]  # No buildings
     
-    env.close()
+    if use_shadow_projection:
+        # Use fast shadow projection algorithm
+        sunlight_minutes = analyzer.analyze_batched_shadow(all_buildings)[0]
+    else:
+        # Use ray-tracing algorithm
+        sunlight_minutes = analyzer.analyze_batched(all_buildings)[0]
+    
+    # Convert to normalized grid (0-1, where 1 = 480 minutes)
+    sunlight_grid = sunlight_minutes / 480.0
     
     # Now render in the exact style of visualize_layout_with_quality
     _render_with_quality_style(scene, sunlight_grid, save_path)
@@ -157,32 +167,25 @@ def _render_with_quality_style(scene: Scene, sunlight_map: np.ndarray, save_path
     ax_info = fig.add_subplot(gs[1])
     
     # ==========================================================================
-    # Main Plot (Left): Scene with Sunlight Heatmap
+    # Main Plot (Left): Scene with Sunlight Heatmap (discrete color bands)
     # ==========================================================================
     
-    # Colormap for sunlight: black (invalid) -> purple -> blue -> green -> yellow
-    colors_sunlight = ['#1a1a2e', '#4a148c', '#1565c0', '#2e7d32', '#f9a825', '#ff6f00']
-    cmap_sunlight = LinearSegmentedColormap.from_list('Sunlight', colors_sunlight)
+    # Get discrete colormap and norm for sunlight hours
+    cmap_sunlight, norm_sunlight = get_sunlight_cmap_and_norm()
     
     # Convert to minutes (480 is max based on config)
     sunlight_minutes = sunlight_map * 480.0
     
-    # Create display array: invalid areas (< 120 min) = 0, valid areas scaled
-    display_sunlight = np.zeros_like(sunlight_minutes)
+    # Track valid mask for statistics
     valid_mask = sunlight_minutes >= 120.0
-    # Invalid areas (< 120 min) stay at 0 (black/dark)
-    # Valid areas (>= 120 min) are scaled from 0.15 to 1.0
-    display_sunlight[valid_mask] = 0.15 + 0.85 * (sunlight_minutes[valid_mask] - 120) / (480 - 120)
-    display_sunlight = np.clip(display_sunlight, 0, 1)
     
     ax_main.imshow(
-        display_sunlight,
+        sunlight_minutes,
         origin='lower',
         extent=[0, site_width, 0, site_height],
         cmap=cmap_sunlight,
+        norm=norm_sunlight,
         alpha=0.85,
-        vmin=0,
-        vmax=1,
     )
     
     # Site boundary
@@ -243,10 +246,8 @@ def _render_with_quality_style(scene: Scene, sunlight_map: np.ndarray, save_path
     cbar_bottom = 0.55
     cbar_height = 0.40
     
-    # Draw colorbar gradient matching actual data mapping
-    gradient = np.zeros((256, 1))
-    gradient[:38] = 0.0  # Invalid region: solid black
-    gradient[38:] = np.linspace(0.15, 1.0, 256 - 38).reshape(-1, 1)  # Valid region: gradient
+    # Draw colorbar with discrete color bands (8 colors for 8 hour ranges)
+    gradient = np.linspace(0, 480, 256).reshape(-1, 1)  # 0-480 minutes
     
     cbar_ax = fig.add_axes([
         ax_info.get_position().x0 + cbar_left * ax_info.get_position().width,
@@ -254,12 +255,14 @@ def _render_with_quality_style(scene: Scene, sunlight_map: np.ndarray, save_path
         cbar_width * ax_info.get_position().width,
         cbar_height * ax_info.get_position().height
     ])
-    cbar_ax.imshow(gradient, aspect='auto', cmap=cmap_sunlight, origin='lower', vmin=0, vmax=1)
+    cbar_ax.imshow(gradient, aspect='auto', cmap=cmap_sunlight, norm=norm_sunlight, origin='lower')
     cbar_ax.set_xticks([])
-    cbar_ax.set_yticks([19, 38, 110, 183, 255])
-    cbar_ax.set_yticklabels(['<120\n(invalid)', '120', '240', '360', '480'], fontsize=9)
+    # Tick positions at hour boundaries
+    tick_positions = [int(h * 256 / 480) for h in SUNLIGHT_BOUNDARIES_MINUTES]
+    cbar_ax.set_yticks(tick_positions)
+    cbar_ax.set_yticklabels(SUNLIGHT_HOUR_LABELS, fontsize=9)
     cbar_ax.yaxis.tick_right()
-    cbar_ax.set_title('Sunlight\n(minutes)', fontsize=10, fontweight='bold', pad=8)
+    cbar_ax.set_title('Sunlight\n(hours)', fontsize=10, fontweight='bold', pad=8)
     
     # --- Scene Info ---
     info_y = 0.48
