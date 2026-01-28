@@ -8,6 +8,7 @@ Separated from train.py to make them picklable for SubprocVecEnv with spawn.
 Classes defined in __main__ cannot be pickled properly when using multiprocessing
 with 'spawn' start method, so we need them in a separate importable module.
 """
+import math
 import numpy as np
 from typing import List, Dict, Any
 
@@ -21,6 +22,7 @@ from envs.building_layout_env import (
     DEFAULT_SITE_HEIGHT,
     MIN_SPACING_EW,
     MIN_SPACING_NS,
+    MIN_SPACING_CORNER,
 )
 
 
@@ -405,8 +407,8 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
             dy = abs(y - ey)  # Center distance North-South
             
             # Spacing = center distance - sum of half-widths
-            spacing_ew = dx - BUILDING_WIDTH  # Both buildings have width 30
-            spacing_ns = dy - BUILDING_DEPTH  # Both buildings have depth 15
+            spacing_ew = dx - BUILDING_WIDTH  # Both buildings have width 35
+            spacing_ns = dy - BUILDING_DEPTH  # Both buildings have depth 16
             
             # Check overlap (both spacings negative means overlap)
             if spacing_ew < 0 and spacing_ns < 0:
@@ -422,6 +424,13 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
                 # Buildings are stacked in N-S direction
                 if spacing_ns < MIN_SPACING_NS:
                     return False, 'insufficient_ns_spacing'
+            
+            if spacing_ew >= 0 and spacing_ns >= 0:
+                # Buildings are diagonal (no axis overlap)
+                # Euclidean distance between nearest corners must be >= MIN_SPACING_CORNER (13m)
+                corner_distance = math.sqrt(spacing_ew**2 + spacing_ns**2)
+                if corner_distance < MIN_SPACING_CORNER:
+                    return False, 'insufficient_corner_spacing'
         
         return True, None
     

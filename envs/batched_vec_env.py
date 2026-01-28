@@ -58,6 +58,7 @@ class BatchedSunlightVecEnv(VecEnv if HAS_SB3 else object):
         envs: List[BuildingLayoutEnv],
         device: str = "cuda",
         config_path: Optional[str] = None,
+        use_shadow_projection: bool = False,
     ):
         """
         Initialize the batched vectorized environment.
@@ -66,6 +67,9 @@ class BatchedSunlightVecEnv(VecEnv if HAS_SB3 else object):
             envs: List of BuildingLayoutEnv instances (should have deferred_simulation=True)
             device: Device for batched simulation ("cuda" or "cpu")
             config_path: Optional path to simulator config file
+            use_shadow_projection: If True, use fast O(buildings × rays) shadow projection
+                                   instead of O(grid_points × rays × triangles) ray-tracing.
+                                   Shadow projection is faster but has ~5% edge inaccuracy.
         """
         self.envs = envs
         self.num_envs = len(envs)
@@ -90,6 +94,7 @@ class BatchedSunlightVecEnv(VecEnv if HAS_SB3 else object):
         
         # Initialize batched analyzer for shared simulation
         self.device = device
+        self.use_shadow_projection = use_shadow_projection
         self.batched_analyzer = BatchedSunlightAnalyzer(
             n_envs=self.num_envs,
             grid_size=max(self.site_width, self.site_height),
@@ -120,6 +125,7 @@ class BatchedSunlightVecEnv(VecEnv if HAS_SB3 else object):
         print(f"  Site size: {self.site_width}x{self.site_height}")
         print(f"  Device: {device}")
         print(f"  Obstacles: {len(self.obstacles)}")
+        print(f"  Shadow projection: {use_shadow_projection}")
     
     def step_async(self, actions: np.ndarray) -> None:
         """
@@ -165,7 +171,10 @@ class BatchedSunlightVecEnv(VecEnv if HAS_SB3 else object):
         all_buildings = [env.buildings.copy() for env in self.envs]
         
         # Phase 3: Run ONE batched GPU simulation
-        sunlight_grids = self.batched_analyzer.analyze_batched(all_buildings)
+        if self.use_shadow_projection:
+            sunlight_grids = self.batched_analyzer.analyze_batched_shadow(all_buildings)
+        else:
+            sunlight_grids = self.batched_analyzer.analyze_batched(all_buildings)
         
         # Phase 4: Distribute results back to environments
         for i, env in enumerate(self.envs):
@@ -401,6 +410,7 @@ class MultiGPUBatchedVecEnv(VecEnv if HAS_SB3 else object):
         phase2: bool = False,
         max_buildings: Optional[int] = None,
         base_seed: int = 42,
+        use_shadow_projection: bool = False,
     ):
         """
         Initialize multi-GPU batched environment.
@@ -412,6 +422,8 @@ class MultiGPUBatchedVecEnv(VecEnv if HAS_SB3 else object):
             phase2: Whether to use Phase2MonitorEnv
             max_buildings: Maximum buildings for Phase 2
             base_seed: Random seed base
+            use_shadow_projection: If True, use fast O(buildings × rays) shadow projection
+                                   instead of O(grid_points × rays × triangles) ray-tracing.
         """
         self.gpu_ids = gpu_ids
         self.envs_per_gpu = envs_per_gpu
@@ -421,6 +433,7 @@ class MultiGPUBatchedVecEnv(VecEnv if HAS_SB3 else object):
         self.phase2 = phase2
         self.max_buildings = max_buildings
         self._base_seed = base_seed
+        self.use_shadow_projection = use_shadow_projection
         
         # Create reference environment to get spaces
         from rl.env_wrappers import EpisodeMonitorEnv, Phase2MonitorEnv
@@ -469,6 +482,7 @@ class MultiGPUBatchedVecEnv(VecEnv if HAS_SB3 else object):
                     phase2,
                     max_buildings,
                     base_seed + env_offset,
+                    use_shadow_projection,
                 ),
                 daemon=True,
             )
@@ -486,6 +500,7 @@ class MultiGPUBatchedVecEnv(VecEnv if HAS_SB3 else object):
         print(f"  GPUs: {gpu_ids}")
         print(f"  Environments per GPU: {envs_per_gpu}")
         print(f"  Total environments: {self.num_envs}")
+        print(f"  Shadow projection: {use_shadow_projection}")
     
     def step_async(self, actions: np.ndarray) -> None:
         """Send actions to all GPU workers."""
@@ -638,6 +653,7 @@ def _gpu_worker(
     phase2: bool,
     max_buildings: Optional[int],
     seed: int,
+    use_shadow_projection: bool = False,
 ):
     """
     Worker process that runs BatchedSunlightVecEnv on a single GPU.
@@ -683,7 +699,11 @@ def _gpu_worker(
             envs.append(env)
         
         # Create BatchedSunlightVecEnv
-        vec_env = BatchedSunlightVecEnv(envs, device='cuda')
+        vec_env = BatchedSunlightVecEnv(
+            envs, 
+            device='cuda',
+            use_shadow_projection=use_shadow_projection,
+        )
         
         # Signal ready
         conn.send("ready")
@@ -751,7 +771,7 @@ def make_batched_vec_env(
     Example:
         def make_env():
             return BuildingLayoutEnv(
-                scene_path="scenes/scene1_empty/scene.yaml",
+                scene_path="scenes/scene1_large/scene.yaml",
                 deferred_simulation=True,
             )
         

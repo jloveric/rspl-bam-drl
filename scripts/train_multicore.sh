@@ -17,7 +17,7 @@
 # Usage:
 #   ./scripts/train_multicore.sh                    # Distributed with empty scene
 #   ./scripts/train_multicore.sh --single-gpu       # Single GPU mode
-#   ./scripts/train_multicore.sh --scene scenes/scene2_center_barrier/scene.yaml  # With obstacles
+#   ./scripts/train_multicore.sh --scene scenes/scene1_large/scene.yaml  # Large 400x400 site
 #
 
 set -e
@@ -71,9 +71,9 @@ MAX_BUILDINGS=""
 LOAD_MODEL=""
 
 # Scene configuration
-# Scene file path (e.g., "scenes/scene2_center_barrier/scene.yaml")
+# Scene file path (e.g., "scenes/scene1_large/scene.yaml")
 # If empty, uses the default empty scene (no obstacles)
-SCENE="scenes/scene2_center_barrier/scene.yaml"
+SCENE="scenes/scene1_large/scene.yaml"
 
 # Parse arguments
 while [[ $# -gt 0 ]]; do
@@ -181,12 +181,13 @@ while [[ $# -gt 0 ]]; do
             echo "  --phase2           Run Phase 2 (layout optimization)"
             echo "  --max-buildings N  Max buildings for Phase 2"
             echo "  --load-model PATH  Path to model to load"
-            echo "  --scene PATH       Scene YAML file (e.g., scenes/scene2_center_barrier/scene.yaml)"
+            echo "  --scene PATH       Scene YAML file (e.g., scenes/scene1_large/scene.yaml)"
             echo "                     If not specified, uses empty scene (no obstacles)"
+            echo "  --no-shadow-projection  Disable shadow projection (use ray-tracing)"
+            echo "                          Shadow projection is enabled by default (~48x faster)"
             echo ""
             echo "Available scenes:"
-            echo "  scenes/scene1_empty/scene.yaml           - Empty site (default)"
-            echo "  scenes/scene2_center_barrier/scene.yaml  - 30x30m barrier in center"
+            echo "  scenes/scene1_large/scene.yaml           - Large 400x400m empty site"
             echo ""
             exit 0
             ;;

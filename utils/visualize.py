@@ -17,8 +17,8 @@ from matplotlib.colors import LinearSegmentedColormap, Normalize
 # =============================================================================
 # FIXED PHYSICAL CONSTANTS (DO NOT MODIFY)
 # =============================================================================
-BUILDING_WIDTH = 30      # East-West dimension in meters
-BUILDING_DEPTH = 15      # North-South dimension in meters
+BUILDING_WIDTH = 35      # East-West dimension in meters
+BUILDING_DEPTH = 16      # North-South dimension in meters
 
 # Default site dimensions (can be overridden per-scene)
 DEFAULT_SITE_WIDTH = 200   # Site width in meters
@@ -359,7 +359,7 @@ def create_layout_animation(
         ax.add_patch(site_rect)
         
         # Valid region (compute dynamically based on site dimensions)
-        valid_x_min = BUILDING_WIDTH // 2  # = 15
+        valid_x_min = BUILDING_WIDTH // 2  # = 17
         valid_y_min = (BUILDING_DEPTH + 1) // 2  # = 8
         valid_width = site_width - BUILDING_WIDTH  # e.g., 200 - 30 = 170
         valid_height = site_height - (BUILDING_DEPTH + 1)  # e.g., 200 - 16 = 184

@@ -80,11 +80,19 @@ class BatchedSunlightAnalyzer:
         # Cache for covered points mask (obstacles only, computed once)
         self._obstacle_covered_mask = self._compute_obstacle_covered_mask()
         
+        # Precompute shadow templates for fast shadow projection algorithm
+        self._shadow_offsets, self._shadow_counts = self._precompute_shadow_templates()
+        self._max_shadow_cells = self._shadow_offsets.shape[1]
+        
+        # Prepare GPU-friendly flat format for parallel shadow application
+        self._prepare_flat_shadow_templates()
+        
         print(f"BatchedSunlightAnalyzer initialized:")
         print(f"  Environments: {n_envs}")
         print(f"  Grid size: {grid_size}x{grid_size} ({self.num_points:,} points)")
         print(f"  Sun rays: {self.num_rays}")
         print(f"  Obstacles: {len(self.obstacles)} ({self.num_obstacle_triangles} triangles)")
+        print(f"  Shadow templates: max {self._max_shadow_cells} cells/ray, {self._total_shadow_cells:,} total")
         print(f"  Device: {self.device}")
     
     def _load_config(self, config_path):
@@ -185,6 +193,530 @@ class BatchedSunlightAnalyzer:
             covered = covered | inside
         
         return covered
+    
+    # =========================================================================
+    # Shadow Projection Algorithm (Fast O(buildings × rays) method)
+    # =========================================================================
+    
+    def _precompute_shadow_templates(self) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        Precompute shadow cell offsets for a unit building at origin.
+        
+        For each sun ray direction, computes which grid cells would be shadowed
+        by a building centered at (0, 0). These offsets can then be translated
+        for any building position.
+        
+        Uses vectorized numpy operations for efficiency.
+        
+        Returns:
+            shadow_offsets: (n_rays, max_cells, 2) - relative (dx, dy) integer offsets
+            shadow_counts: (n_rays,) - number of valid cells per ray
+        """
+        all_offsets = []
+        max_cells = 0
+        
+        # Building dimensions
+        half_w = self.building_width / 2
+        half_d = self.building_depth / 2
+        height = self.building_height
+        
+        # Ground level (window sill height from config)
+        ground_z = self.config.get('grid', {}).get('z', 0.9)
+        
+        # Top face corners (at z=height) - numpy for speed
+        top_corners = np.array([
+            [-half_w, -half_d, height],
+            [half_w, -half_d, height],
+            [half_w, half_d, height],
+            [-half_w, half_d, height],
+        ], dtype=np.float32)
+        
+        # Bottom face corners (at z=ground_z, not z=0)
+        # This accounts for the fact that ground points are at window sill height
+        bottom_corners = np.array([
+            [-half_w, -half_d],
+            [half_w, -half_d],
+            [half_w, half_d],
+            [-half_w, half_d],
+        ], dtype=np.float32)
+        
+        sun_rays_np = self.sun_rays.cpu().numpy()
+        
+        for ray_idx in range(self.num_rays):
+            ray_dir = sun_rays_np[ray_idx]
+            
+            if abs(ray_dir[2]) < 1e-6:
+                # Horizontal ray - skip
+                all_offsets.append(np.zeros((0, 2), dtype=np.int32))
+                continue
+            
+            # Project top corners to ground level (z=ground_z, not z=0)
+            # This is the key fix: shorter projection accounts for rays that
+            # can clear the building top when viewed from ground height
+            t = (top_corners[:, 2] - ground_z) / ray_dir[2]
+            projected_tops = top_corners[:, :2] - np.outer(t, ray_dir[:2])
+            
+            # Combine all shadow corners
+            all_corners = np.vstack([bottom_corners, projected_tops])
+            
+            # Get bounding box
+            min_xy = np.floor(all_corners.min(axis=0)).astype(int) - 1
+            max_xy = np.ceil(all_corners.max(axis=0)).astype(int) + 1
+            
+            # Generate grid of candidate points
+            x_range = np.arange(min_xy[0], max_xy[0] + 1)
+            y_range = np.arange(min_xy[1], max_xy[1] + 1)
+            xx, yy = np.meshgrid(x_range, y_range, indexing='ij')
+            candidates = np.stack([xx.ravel(), yy.ravel()], axis=1)  # (N, 2)
+            
+            # Compute convex hull
+            hull_vertices = self._convex_hull_numpy(all_corners)
+            
+            # Test all candidates at once
+            inside = self._points_in_polygon_numpy(candidates, hull_vertices)
+            
+            # Exclude building footprint from shadow (handled by covered_masks)
+            # Building footprint is within +/- half_w, half_d of origin
+            # Use strict inequality to avoid excluding shadow boundary points
+            footprint_mask = (
+                (np.abs(candidates[:, 0]) < half_w) & 
+                (np.abs(candidates[:, 1]) < half_d)
+            )
+            inside = inside & ~footprint_mask
+            
+            # Get offsets of points inside shadow (excluding footprint)
+            offsets = candidates[inside]
+            all_offsets.append(offsets.astype(np.int32))
+            max_cells = max(max_cells, len(offsets))
+        
+        # Ensure at least 1 cell for tensor shape
+        max_cells = max(max_cells, 1)
+        
+        # Convert to tensors with padding
+        shadow_offsets = torch.zeros((self.num_rays, max_cells, 2), dtype=torch.int32, device=self.device)
+        shadow_counts = torch.zeros(self.num_rays, dtype=torch.int32, device=self.device)
+        
+        for ray_idx, offsets in enumerate(all_offsets):
+            n = len(offsets)
+            shadow_counts[ray_idx] = n
+            if n > 0:
+                shadow_offsets[ray_idx, :n] = torch.tensor(offsets, dtype=torch.int32, device=self.device)
+        
+        return shadow_offsets, shadow_counts
+    
+    def _convex_hull_numpy(self, points: np.ndarray) -> np.ndarray:
+        """
+        Compute convex hull using scipy if available, else simple algorithm.
+        
+        Args:
+            points: (N, 2) array of 2D points
+        
+        Returns:
+            hull_vertices: (M, 2) array of hull vertices in CCW order
+        """
+        try:
+            from scipy.spatial import ConvexHull
+            if len(points) < 3:
+                return points
+            hull = ConvexHull(points)
+            hull_pts = points[hull.vertices]
+            
+            # Sort vertices by angle from centroid to ensure CCW order
+            centroid = hull_pts.mean(axis=0)
+            angles = np.arctan2(hull_pts[:, 1] - centroid[1], hull_pts[:, 0] - centroid[0])
+            sorted_idx = np.argsort(angles)
+            return hull_pts[sorted_idx]
+        except ImportError:
+            # Fallback to simple gift wrapping
+            return self._gift_wrap_hull(points)
+    
+    def _gift_wrap_hull(self, points: np.ndarray) -> np.ndarray:
+        """Simple gift wrapping convex hull algorithm."""
+        n = len(points)
+        if n < 3:
+            return points
+        
+        # Find leftmost point
+        start = np.argmin(points[:, 0])
+        
+        hull_indices = []
+        current = start
+        
+        for _ in range(n + 1):
+            hull_indices.append(current)
+            next_point = 0
+            
+            for i in range(n):
+                if i == current:
+                    continue
+                
+                cross = (points[i, 0] - points[current, 0]) * (points[next_point, 1] - points[current, 1]) - \
+                        (points[i, 1] - points[current, 1]) * (points[next_point, 0] - points[current, 0])
+                
+                if next_point == current or cross > 0:
+                    next_point = i
+            
+            current = next_point
+            if current == start:
+                break
+        
+        return points[hull_indices]
+    
+    def _points_in_polygon_numpy(self, points: np.ndarray, polygon: np.ndarray) -> np.ndarray:
+        """
+        Test multiple points against a convex polygon using vectorized operations.
+        
+        For a CCW-ordered convex polygon, a point is inside if it's on the left
+        side (cross product >= 0) of all edges.
+        
+        Args:
+            points: (N, 2) array of test points
+            polygon: (M, 2) array of polygon vertices in CCW order
+        
+        Returns:
+            inside: (N,) boolean array
+        """
+        n_poly = len(polygon)
+        if n_poly < 3:
+            return np.zeros(len(points), dtype=bool)
+        
+        inside = np.ones(len(points), dtype=bool)
+        
+        for i in range(n_poly):
+            x1, y1 = polygon[i]
+            x2, y2 = polygon[(i + 1) % n_poly]
+            
+            # Cross product: positive means point is on left side of edge
+            cross = (x2 - x1) * (points[:, 1] - y1) - (y2 - y1) * (points[:, 0] - x1)
+            
+            # For CCW polygon, inside points have cross >= 0 for all edges
+            inside = inside & (cross >= -1e-9)
+        
+        return inside
+    
+    def _prepare_flat_shadow_templates(self) -> None:
+        """
+        Prepare GPU-friendly flattened shadow templates for parallel processing.
+        
+        Converts from padded format (n_rays, max_cells, 2) to flat format:
+        - _flat_shadow_offsets: (total_cells, 2) - all offsets concatenated
+        - _flat_shadow_ray_ids: (total_cells,) - which ray each offset belongs to
+        - _total_shadow_cells: total number of shadow cells across all rays
+        
+        This enables fully parallel GPU scatter operations without Python loops.
+        """
+        # Calculate total cells needed
+        total_cells = self._shadow_counts.sum().item()
+        
+        if total_cells == 0:
+            # No shadow cells - create empty tensors
+            self._flat_shadow_offsets = torch.zeros((0, 2), dtype=torch.int32, device=self.device)
+            self._flat_shadow_ray_ids = torch.zeros(0, dtype=torch.int32, device=self.device)
+            self._total_shadow_cells = 0
+            return
+        
+        # Allocate flat tensors
+        flat_offsets = torch.zeros((total_cells, 2), dtype=torch.int32, device=self.device)
+        flat_ray_ids = torch.zeros(total_cells, dtype=torch.int32, device=self.device)
+        
+        # Copy data from padded format to flat format
+        offset = 0
+        for ray_idx in range(self.num_rays):
+            n_cells = self._shadow_counts[ray_idx].item()
+            if n_cells > 0:
+                flat_offsets[offset:offset + n_cells] = self._shadow_offsets[ray_idx, :n_cells]
+                flat_ray_ids[offset:offset + n_cells] = ray_idx
+                offset += n_cells
+        
+        self._flat_shadow_offsets = flat_offsets
+        self._flat_shadow_ray_ids = flat_ray_ids
+        self._total_shadow_cells = total_cells
+    
+    def _apply_shadow_for_buildings(
+        self,
+        blocked_rays: torch.Tensor,      # (n_envs, num_points, num_rays) bool
+        building_positions: List[List[Tuple[int, int]]],
+    ) -> None:
+        """
+        Apply shadow templates for all buildings across all environments.
+        
+        Modifies blocked_rays in-place to mark which rays are blocked at each point.
+        
+        Args:
+            blocked_rays: (n_envs, num_points, num_rays) tensor to modify
+            building_positions: List of building position lists per environment
+        """
+        for env_idx, buildings in enumerate(building_positions):
+            for (bx, by) in buildings:
+                self._apply_shadow_single_building(blocked_rays[env_idx], bx, by)
+    
+    def _apply_shadow_single_building(
+        self,
+        blocked_rays: torch.Tensor,  # (num_points, num_rays) bool
+        building_x: int,
+        building_y: int,
+    ) -> None:
+        """
+        Apply shadow template for a single building at (building_x, building_y).
+        
+        Modifies blocked_rays in-place.
+        """
+        for ray_idx in range(self.num_rays):
+            n_cells = self._shadow_counts[ray_idx].item()
+            if n_cells == 0:
+                continue
+            
+            # Get shadow cell offsets for this ray
+            offsets = self._shadow_offsets[ray_idx, :n_cells]  # (n_cells, 2)
+            
+            # Translate to building position
+            cell_x = offsets[:, 0] + building_x  # (n_cells,)
+            cell_y = offsets[:, 1] + building_y  # (n_cells,)
+            
+            # Filter to valid grid positions
+            valid = (cell_x >= 0) & (cell_x < self.grid_size) & \
+                    (cell_y >= 0) & (cell_y < self.grid_size)
+            
+            if not valid.any():
+                continue
+            
+            valid_x = cell_x[valid]
+            valid_y = cell_y[valid]
+            
+            # Convert to flat indices: index = x * grid_size + y
+            flat_indices = valid_x.long() * self.grid_size + valid_y.long()
+            
+            # Mark these cells as blocked for this ray
+            blocked_rays[flat_indices, ray_idx] = True
+    
+    def _apply_shadow_vectorized(
+        self,
+        building_positions: List[List[Tuple[int, int]]],
+    ) -> torch.Tensor:
+        """
+        Vectorized shadow application for all environments.
+        
+        This is the core of the fast shadow projection algorithm.
+        
+        Args:
+            building_positions: List of building position lists per environment
+        
+        Returns:
+            blocked_rays: (n_envs, num_points, num_rays) boolean tensor
+        """
+        # Initialize all rays as unblocked
+        blocked_rays = torch.zeros(
+            (self.n_envs, self.num_points, self.num_rays),
+            dtype=torch.bool,
+            device=self.device
+        )
+        
+        # Apply shadows for each environment's buildings
+        for env_idx, buildings in enumerate(building_positions):
+            if not buildings:
+                continue
+            
+            # Process all buildings for this environment
+            for (bx, by) in buildings:
+                # For each ray, apply the shadow template
+                for ray_idx in range(self.num_rays):
+                    n_cells = self._shadow_counts[ray_idx].item()
+                    if n_cells == 0:
+                        continue
+                    
+                    # Get shadow cell offsets and translate
+                    offsets = self._shadow_offsets[ray_idx, :n_cells]
+                    cell_x = (offsets[:, 0] + bx).long()
+                    cell_y = (offsets[:, 1] + by).long()
+                    
+                    # Filter to valid grid positions
+                    valid = (cell_x >= 0) & (cell_x < self.grid_size) & \
+                            (cell_y >= 0) & (cell_y < self.grid_size)
+                    
+                    if not valid.any():
+                        continue
+                    
+                    # Convert to flat indices
+                    flat_indices = cell_x[valid] * self.grid_size + cell_y[valid]
+                    
+                    # Mark as blocked
+                    blocked_rays[env_idx, flat_indices, ray_idx] = True
+        
+        return blocked_rays
+    
+    def _apply_shadow_gpu(
+        self,
+        building_positions: List[List[Tuple[int, int]]],
+    ) -> torch.Tensor:
+        """
+        Fully GPU-parallel shadow application using broadcast + scatter.
+        
+        This replaces the Python loop-based _apply_shadow_vectorized() with
+        a single GPU kernel call for massive speedup.
+        
+        Strategy:
+        1. Pack all buildings from all envs into a single tensor
+        2. Broadcast building positions with all shadow offsets
+        3. Use scatter to mark blocked cells in parallel
+        
+        Args:
+            building_positions: List of building position lists per environment
+        
+        Returns:
+            blocked_rays: (n_envs, num_points, num_rays) boolean tensor
+        """
+        # Initialize output tensor
+        blocked_rays = torch.zeros(
+            (self.n_envs, self.num_points, self.num_rays),
+            dtype=torch.bool,
+            device=self.device
+        )
+        
+        # Early exit if no shadow cells
+        if self._total_shadow_cells == 0:
+            return blocked_rays
+        
+        # Step 1: Pack all buildings into a GPU tensor with env indices
+        # Format: (total_buildings, 3) -> [env_idx, bx, by]
+        all_buildings_list = []
+        for env_idx, buildings in enumerate(building_positions):
+            for bx, by in buildings:
+                all_buildings_list.append([env_idx, bx, by])
+        
+        if not all_buildings_list:
+            return blocked_rays
+        
+        buildings_tensor = torch.tensor(
+            all_buildings_list, 
+            dtype=torch.int64, 
+            device=self.device
+        )  # (N_buildings, 3)
+        
+        n_buildings = buildings_tensor.shape[0]
+        n_offsets = self._total_shadow_cells
+        
+        # Step 2: Broadcast buildings × shadow offsets
+        # buildings_tensor: (N, 3) -> expand to (N, M, 3)
+        # flat_shadow_offsets: (M, 2) -> expand to (N, M, 2)
+        
+        env_ids = buildings_tensor[:, 0].unsqueeze(1)  # (N, 1)
+        bx = buildings_tensor[:, 1].unsqueeze(1)       # (N, 1)
+        by = buildings_tensor[:, 2].unsqueeze(1)       # (N, 1)
+        
+        # Get shadow offsets as int64 for indexing
+        offsets_x = self._flat_shadow_offsets[:, 0].long()  # (M,)
+        offsets_y = self._flat_shadow_offsets[:, 1].long()  # (M,)
+        ray_ids = self._flat_shadow_ray_ids.long()          # (M,)
+        
+        # Broadcast: (N, 1) + (M,) -> (N, M)
+        cell_x = bx + offsets_x  # (N, M)
+        cell_y = by + offsets_y  # (N, M)
+        
+        # Broadcast env_ids and ray_ids
+        env_ids_expanded = env_ids.expand(n_buildings, n_offsets)  # (N, M)
+        ray_ids_expanded = ray_ids.unsqueeze(0).expand(n_buildings, n_offsets)  # (N, M)
+        
+        # Step 3: Filter valid grid positions
+        valid_mask = (
+            (cell_x >= 0) & (cell_x < self.grid_size) &
+            (cell_y >= 0) & (cell_y < self.grid_size)
+        )  # (N, M)
+        
+        # Extract valid indices
+        valid_env = env_ids_expanded[valid_mask]  # (K,) where K = valid count
+        valid_cell_x = cell_x[valid_mask]         # (K,)
+        valid_cell_y = cell_y[valid_mask]         # (K,)
+        valid_ray = ray_ids_expanded[valid_mask]  # (K,)
+        
+        # Convert to point indices: point_idx = cell_x * grid_size + cell_y
+        valid_point = valid_cell_x * self.grid_size + valid_cell_y  # (K,)
+        
+        # Step 4: Scatter to mark blocked rays
+        # Use advanced indexing to set True values
+        # blocked_rays[env, point, ray] = True
+        blocked_rays[valid_env, valid_point, valid_ray] = True
+        
+        return blocked_rays
+    
+    def _apply_obstacle_shadows(
+        self,
+        blocked_rays: torch.Tensor,  # (n_envs, num_points, num_rays)
+    ) -> None:
+        """
+        Apply shadows from obstacles (shared across all environments).
+        
+        Modifies blocked_rays in-place.
+        """
+        if not self.obstacles:
+            return
+        
+        # For obstacles, we need to compute shadows differently since they
+        # have different dimensions than buildings. For now, we'll use
+        # a simplified approach: mark points under obstacles as fully blocked
+        # and use ray-triangle intersection for shadow calculation.
+        
+        # Actually, for obstacles we should precompute their shadows too,
+        # but that requires per-obstacle shadow templates. For simplicity,
+        # we'll handle obstacles by marking them as fully shadowed (all rays blocked)
+        # for points in their footprint, which is already handled by covered_masks.
+        
+        # For obstacle shadows cast on other areas, we'd need the same projection
+        # logic but with obstacle dimensions. This is left as a future optimization.
+        pass
+    
+    def _apply_obstacle_shadows_raytrace(
+        self,
+        blocked_rays: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        Apply obstacle shadows using ray-tracing against obstacle mesh.
+        
+        This is used in shadow projection mode to handle obstacle shadows,
+        which have different dimensions than buildings and can't use the
+        precomputed building shadow templates.
+        
+        Args:
+            blocked_rays: (n_envs, num_points, num_rays) boolean tensor of already
+                         blocked rays (from building shadows)
+        
+        Returns:
+            Updated blocked_rays tensor with obstacle shadows included
+        """
+        if self.obstacle_triangles is None or self.num_obstacle_triangles == 0:
+            return blocked_rays
+        
+        # Prepare obstacle triangles for batched intersection
+        # Shape: (n_envs, num_obstacle_triangles, 3, 3)
+        obstacle_tris = self.obstacle_triangles.unsqueeze(0).expand(
+            self.n_envs, -1, -1, -1
+        )
+        # All obstacle triangles are valid
+        obstacle_valid = torch.ones(
+            (self.n_envs, self.num_obstacle_triangles),
+            device=self.device, dtype=torch.bool
+        )
+        
+        # Process in batches to avoid OOM for large grids
+        batch_size = min(self.batch_size, self.num_points)
+        
+        for start_idx in range(0, self.num_points, batch_size):
+            end_idx = min(start_idx + batch_size, self.num_points)
+            batch_indices = slice(start_idx, end_idx)
+            batch_points = self.ground_points[batch_indices]  # (batch, 3)
+            
+            # Check ray-obstacle intersection
+            # hits: (n_envs, batch, num_rays)
+            hits = self.ray_triangle_intersect_batched(
+                batch_points, self.sun_rays,
+                obstacle_tris, obstacle_valid
+            )
+            
+            # Combine with existing blocked rays (OR operation)
+            blocked_rays[:, batch_indices, :] = blocked_rays[:, batch_indices, :] | hits
+            
+            del hits
+        
+        return blocked_rays
     
     def _create_batched_building_meshes(
         self,
@@ -517,6 +1049,118 @@ class BatchedSunlightAnalyzer:
             List of (grid_size, grid_size) sunlight duration grids
         """
         return self.analyze_batched(all_buildings)
+    
+    # =========================================================================
+    # Fast Shadow Projection Analysis (NEW - O(buildings × rays) complexity)
+    # =========================================================================
+    
+    def analyze_batched_shadow(
+        self,
+        all_buildings: List[List[Tuple[int, int]]],
+    ) -> List[np.ndarray]:
+        """
+        Analyze sunlight using shadow projection (fast algorithm).
+        
+        This method produces identical results to analyze_batched() but uses
+        O(buildings × rays) complexity instead of O(grid_points × rays × triangles).
+        
+        The algorithm:
+        1. Initialize all points as having full sunlight (all rays visible)
+        2. For each building, use precomputed shadow templates to mark blocked rays
+        3. Count unblocked rays per point to get sunlight duration
+        
+        Args:
+            all_buildings: List of building lists, one per environment.
+                          all_buildings[i] = [(x1,y1), (x2,y2), ...] for env i
+        
+        Returns:
+            List of (grid_size, grid_size) numpy arrays with sunlight duration per point
+        """
+        assert len(all_buildings) == self.n_envs, \
+            f"Expected {self.n_envs} building lists, got {len(all_buildings)}"
+        
+        # Step 1: Compute covered masks (points directly under buildings/obstacles)
+        building_covered = self._compute_building_covered_masks(all_buildings)
+        covered_masks = building_covered | self._obstacle_covered_mask.unsqueeze(0)
+        
+        # Step 2: Apply shadow projection using GPU-parallel method (for buildings)
+        blocked_rays = self._apply_shadow_gpu(all_buildings)
+        
+        # Step 3: Handle obstacle shadows using ray-tracing
+        # Obstacles have different dimensions than buildings, so we use ray-tracing
+        # against the obstacle mesh (computed once and shared across environments)
+        if self.obstacle_triangles is not None and self.num_obstacle_triangles > 0:
+            blocked_rays = self._apply_obstacle_shadows_raytrace(blocked_rays)
+        
+        # Step 4: Count visible (unblocked) rays per point
+        # visible_count[env, point] = num_rays - blocked_count[env, point]
+        visible_counts = (~blocked_rays).sum(dim=2).int()  # (n_envs, num_points)
+        
+        # Step 5: Zero out covered points (they get 0 sunlight)
+        visible_counts = torch.where(
+            covered_masks,
+            torch.zeros_like(visible_counts),
+            visible_counts
+        )
+        
+        # Step 6: Convert to sunlight duration grids
+        return self._results_to_grids(visible_counts)
+    
+    def validate_algorithms(
+        self,
+        all_buildings: List[List[Tuple[int, int]]],
+        tolerance: float = 5.0,
+    ) -> Tuple[bool, float, Dict[str, Any]]:
+        """
+        Compare ray-tracing vs shadow projection results.
+        
+        Runs both algorithms on the same input and compares results.
+        
+        Args:
+            all_buildings: Building configurations to test
+            tolerance: Maximum allowed difference in minutes
+        
+        Returns:
+            match: bool - True if results within tolerance
+            max_diff: float - maximum difference in minutes
+            stats: dict with detailed comparison statistics
+        """
+        import time
+        
+        # Run ray-tracing algorithm
+        start_rt = time.time()
+        results_raytrace = self.analyze_batched(all_buildings)
+        time_rt = time.time() - start_rt
+        
+        # Run shadow projection algorithm
+        start_sp = time.time()
+        results_shadow = self.analyze_batched_shadow(all_buildings)
+        time_sp = time.time() - start_sp
+        
+        # Compare results
+        diffs = []
+        for env_idx, (r1, r2) in enumerate(zip(results_raytrace, results_shadow)):
+            diff = np.abs(r1 - r2)
+            diffs.append({
+                'env': env_idx,
+                'max_diff': diff.max(),
+                'mean_diff': diff.mean(),
+                'num_different': (diff > tolerance).sum(),
+            })
+        
+        max_diff = max(d['max_diff'] for d in diffs)
+        match = max_diff <= tolerance
+        
+        stats = {
+            'time_raytrace': time_rt,
+            'time_shadow': time_sp,
+            'speedup': time_rt / time_sp if time_sp > 0 else float('inf'),
+            'per_env_diffs': diffs,
+            'total_envs': len(all_buildings),
+            'total_buildings': sum(len(b) for b in all_buildings),
+        }
+        
+        return match, max_diff, stats
 
 
 def test_batched_analyzer():

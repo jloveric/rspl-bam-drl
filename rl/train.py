@@ -1624,6 +1624,10 @@ def main():
                         help='Use BatchedSunlightVecEnv for batched GPU simulation (faster than DummyVecEnv)')
     parser.add_argument('--worker-gpus', type=str, default=None,
                         help='Comma-separated GPU IDs for workers (e.g., "1,2,3,4,5,6,7"). Learner uses GPU 0.')
+    parser.add_argument('--shadow-projection', action='store_true', default=True,
+                        help='Use fast shadow projection algorithm (default: enabled)')
+    parser.add_argument('--no-shadow-projection', dest='shadow_projection', action='store_false',
+                        help='Disable shadow projection, use ray-tracing instead')
     # Curriculum learning arguments (Phase 1)
     parser.add_argument('--curriculum-threshold', type=float, default=0.8,
                         help='Success rate to advance curriculum (default: 0.8 = 80%%)')
@@ -1699,11 +1703,10 @@ def main():
     phase_name = "phase2" if is_phase2 else "phase1"
     
     # Extract scene name for output directory
-    # e.g., "scenes/scene2_center_barrier/scene.yaml" -> "scene2"
-    # e.g., "scenes/scene1_empty/scene.yaml" -> "scene1"
+    # e.g., "scenes/scene1_large/scene.yaml" -> "scene1"
     if args.scene:
-        scene_folder = Path(args.scene).parent.name  # e.g., "scene2_center_barrier"
-        # Extract short name (e.g., "scene2" from "scene2_center_barrier")
+        scene_folder = Path(args.scene).parent.name  # e.g., "scene1_large"
+        # Extract short name (e.g., "scene1" from "scene1_large")
         scene_short = scene_folder.split('_')[0] if '_' in scene_folder else scene_folder
     else:
         scene_short = "empty"
@@ -1797,8 +1800,10 @@ def main():
                 phase2=is_phase2,
                 max_buildings=args.max_buildings,
                 base_seed=args.seed,
+                use_shadow_projection=args.shadow_projection,
             )
             log_progress(f"MultiGPUBatchedVecEnv created: {n_gpus} GPUs × ~{envs_per_gpu} envs = {vec_env.num_envs} total")
+            log_progress(f"Shadow projection: {'enabled (fast)' if args.shadow_projection else 'disabled (ray-tracing)'}")
             
         else:
             # Single-GPU batched simulation
@@ -1833,8 +1838,9 @@ def main():
             for i, env in enumerate(envs):
                 env.reset(seed=args.seed + i)
             
-            vec_env = BatchedSunlightVecEnv(envs, device='cuda')
+            vec_env = BatchedSunlightVecEnv(envs, device='cuda', use_shadow_projection=args.shadow_projection)
             log_progress(f"BatchedSunlightVecEnv created with {vec_env.num_envs} environments")
+            log_progress(f"Shadow projection: {'enabled (fast)' if args.shadow_projection else 'disabled (ray-tracing)'}")
         
     elif args.worker_gpus:
         # Multi-GPU mode: distribute environments across GPUs

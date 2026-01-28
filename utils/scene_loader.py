@@ -55,8 +55,8 @@ class Obstacle:
         self, 
         bx: int, 
         by: int, 
-        building_width: float = 30.0, 
-        building_depth: float = 15.0,
+        building_width: float = 35.0, 
+        building_depth: float = 16.0,
         min_spacing: float = 0.0
     ) -> bool:
         """
@@ -144,8 +144,8 @@ class Scene:
         self, 
         x: int, 
         y: int, 
-        building_width: float = 30.0, 
-        building_depth: float = 15.0,
+        building_width: float = 35.0, 
+        building_depth: float = 16.0,
         min_spacing: float = 0.0
     ) -> bool:
         """

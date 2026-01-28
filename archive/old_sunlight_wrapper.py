@@ -19,9 +19,9 @@ from simulate import sun_simulate
 # FIXED PHYSICAL CONSTANTS (DO NOT MODIFY)
 # These are determined by the external simulation environment
 # =============================================================================
-BUILDING_WIDTH = 30      # East-West dimension in meters
-BUILDING_DEPTH = 15      # North-South dimension in meters
-BUILDING_HEIGHT = 54     # Height in meters
+BUILDING_WIDTH = 35      # East-West dimension in meters
+BUILDING_DEPTH = 16      # North-South dimension in meters
+BUILDING_HEIGHT = 54     # Height in meters (3 floors × 18m = 54m)
 SITE_WIDTH = 200         # Site width in meters
 SITE_HEIGHT = 200        # Site height in meters
 SAMPLING_RESOLUTION = 1.5  # Sampling point spacing in meters
@@ -216,7 +216,7 @@ class SunlightSimulator:
             
             # Check points along southern edge
             edge_daylight = []
-            for dx in range(-15, 16, 5):  # Building width is 30m (-15 to +15)
+            for dx in range(-17, 18, 5):  # Building width is 35m (-17 to +17)
                 sample_x = round((cx + dx) / 5) * 5
                 key = (sample_x, south_y_rounded)
                 if key in point_to_daylight:

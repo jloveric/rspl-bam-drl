@@ -67,8 +67,8 @@ class ParallelSunlightSimulator:
         self.num_points = self.ground_points.shape[0]
         
         # Building dimensions (from config)
-        self.building_width = 30.0
-        self.building_depth = 15.0
+        self.building_width = 35.0
+        self.building_depth = 16.0
         self.building_height = 54.0
         
         # Pre-allocate result tensors for efficiency

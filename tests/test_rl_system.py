@@ -24,7 +24,7 @@ try:
         compute_valid_x_min, compute_valid_x_max,
         compute_valid_y_min, compute_valid_y_max,
         compute_action_space_size,
-        MIN_SPACING_EW, MIN_SPACING_NS,
+        MIN_SPACING_EW, MIN_SPACING_NS, MIN_SPACING_CORNER,
     )
     from envs.sunlight_wrapper import SunlightSimulator
     from rl.networks import CustomCNN, LightweightCNN, get_feature_extractor
@@ -36,11 +36,11 @@ except Exception as e:
 # Test 2: Verify fixed constants
 print("\n[Test 2] Verifying fixed physical constants...")
 constants_ok = True
-if BUILDING_WIDTH != 30:
-    print(f"  [FAIL] BUILDING_WIDTH should be 30, got {BUILDING_WIDTH}")
+if BUILDING_WIDTH != 35:
+    print(f"  [FAIL] BUILDING_WIDTH should be 35, got {BUILDING_WIDTH}")
     constants_ok = False
-if BUILDING_DEPTH != 15:
-    print(f"  [FAIL] BUILDING_DEPTH should be 15, got {BUILDING_DEPTH}")
+if BUILDING_DEPTH != 16:
+    print(f"  [FAIL] BUILDING_DEPTH should be 16, got {BUILDING_DEPTH}")
     constants_ok = False
 if BUILDING_HEIGHT != 54:
     print(f"  [FAIL] BUILDING_HEIGHT should be 54, got {BUILDING_HEIGHT}")
@@ -95,17 +95,23 @@ else:
 
 # Test 4: Verify spacing constraints
 print("\n[Test 4] Verifying spacing constraints...")
-# MIN_SPACING_EW = BUILDING_WIDTH = 30m (side-by-side constraint)
+# MIN_SPACING_EW = BUILDING_WIDTH = 35m (side-by-side constraint)
 # MIN_SPACING_NS = BUILDING_HEIGHT * 1.2 = 54 * 1.2 = 64.8m (stacked constraint)
-if MIN_SPACING_EW == 30:
+# MIN_SPACING_CORNER = 13m (diagonal/corner constraint)
+if MIN_SPACING_EW == 35:
     print(f"  [PASS] East-West spacing: {MIN_SPACING_EW}m (building width)")
 else:
-    print(f"  [FAIL] E-W spacing should be 30m (building width), got {MIN_SPACING_EW}m")
+    print(f"  [FAIL] E-W spacing should be 35m (building width), got {MIN_SPACING_EW}m")
 
 if MIN_SPACING_NS == 64.8:
     print(f"  [PASS] North-South spacing: {MIN_SPACING_NS}m (height * 1.2)")
 else:
     print(f"  [FAIL] N-S spacing should be 64.8m (height * 1.2), got {MIN_SPACING_NS}m")
+
+if MIN_SPACING_CORNER == 13:
+    print(f"  [PASS] Corner spacing: {MIN_SPACING_CORNER}m (diagonal minimum)")
+else:
+    print(f"  [FAIL] Corner spacing should be 13m, got {MIN_SPACING_CORNER}m")
 
 # Test 5: Initialize environment with mock simulation
 print("\n[Test 5] Initializing environment (mock simulation)...")
@@ -193,22 +199,28 @@ env.buildings = [(100, 100)]  # Manually add a building for testing
 
 # Spacing constraints (from building_layout_env.py):
 # - E-W: When buildings are side-by-side (N-S projections overlap), 
-#   E-W spacing >= MIN_SPACING_EW = 30m (building width)
-#   center_distance >= BUILDING_WIDTH + MIN_SPACING_EW = 30 + 30 = 60m
+#   E-W spacing >= MIN_SPACING_EW = 35m (building width)
+#   center_distance >= BUILDING_WIDTH + MIN_SPACING_EW = 35 + 35 = 70m
 # - N-S: When buildings are stacked (E-W projections overlap),
 #   N-S spacing >= MIN_SPACING_NS = 64.8m
-#   center_distance >= BUILDING_DEPTH + MIN_SPACING_NS = 15 + 64.8 = 79.8m
+#   center_distance >= BUILDING_DEPTH + MIN_SPACING_NS = 16 + 64.8 = 80.8m
+# - Corner: When diagonal (no axis overlap),
+#   Euclidean distance between nearest corners >= MIN_SPACING_CORNER = 13m
+#   corner_distance = sqrt(spacing_ew^2 + spacing_ns^2) >= 13m
 
 spacing_tests = [
     # (new_center, expected_valid, description)
     # E-W tests (same y-level, testing E-W spacing)
-    ((100 + 60, 100), True, "exactly E-W min center distance (60m apart)"),
-    ((100 + 59, 100), False, "slightly less than E-W min center distance"),
+    ((100 + 70, 100), True, "exactly E-W min center distance (70m apart)"),
+    ((100 + 69, 100), False, "slightly less than E-W min center distance"),
     # N-S tests (same x-level, testing N-S spacing)
-    ((100, 100 + 80), True, "N-S center distance 80m (> 79.8m required)"),
-    ((100, 100 + 79), False, "N-S center distance 79m (< 79.8m required)"),
-    # Diagonal cases (no N-S or E-W overlap)
-    ((100 + 50, 100 + 50), True, "diagonal - no axis-aligned overlap"),
+    ((100, 100 + 81), True, "N-S center distance 81m (> 80.8m required)"),
+    ((100, 100 + 80), False, "N-S center distance 80m (< 80.8m required)"),
+    # Diagonal/corner cases (Euclidean distance between corners)
+    ((100 + 50, 100 + 50), True, "diagonal - corner dist sqrt(15^2+34^2)=37.2m >= 13m"),
+    ((100 + 45, 100 + 26), True, "diagonal - corner dist sqrt(10^2+10^2)=14.1m >= 13m"),
+    ((100 + 40, 100 + 20), False, "diagonal - corner dist sqrt(5^2+4^2)=6.4m < 13m"),
+    ((100 + 38, 100 + 19), False, "diagonal - corner dist sqrt(3^2+3^2)=4.2m < 13m"),
     # Overlap cases
     ((100 + 10, 100 + 10), False, "overlapping buildings"),
 ]
@@ -427,10 +439,10 @@ try:
     from pathlib import Path
     
     # Find the scene file
-    scene_path = Path("scenes/scene3_large/scene.yaml")
+    scene_path = Path("scenes/scene1_large/scene.yaml")
     if not scene_path.exists():
         # Try relative to project root
-        scene_path = Path(__file__).parent.parent / "scenes/scene3_large/scene.yaml"
+        scene_path = Path(__file__).parent.parent / "scenes/scene1_large/scene.yaml"
     
     if scene_path.exists():
         env_400 = BuildingLayoutEnv(

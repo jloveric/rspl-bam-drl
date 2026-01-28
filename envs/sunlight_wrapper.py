@@ -25,9 +25,9 @@ if TYPE_CHECKING:
 # FIXED PHYSICAL CONSTANTS (DO NOT MODIFY)
 # These are determined by the simulation environment
 # =============================================================================
-BUILDING_WIDTH = 30      # East-West dimension in meters
-BUILDING_DEPTH = 15      # North-South dimension in meters
-BUILDING_HEIGHT = 54     # Height in meters
+BUILDING_WIDTH = 35      # East-West dimension in meters
+BUILDING_DEPTH = 16      # North-South dimension in meters
+BUILDING_HEIGHT = 54     # Height in meters (3 floors × 18m = 54m)
 SAMPLING_RESOLUTION = 1.0  # Sampling point spacing in meters (1m grid)
 
 # Default site dimensions (can be overridden per-scene)
@@ -262,7 +262,7 @@ class SunlightSimulator:
             south_y = max(0, south_y)  # Clamp to grid bounds
             
             # X range of building footprint (use floor division for consistency)
-            # Building footprint is [cx - 15, cx + 15) = 30 cells
+            # Building footprint is [cx - 17, cx + 18) = 35 cells
             # So west_x = cx - 15, east_x = cx + 15 (exclusive in range())
             west_x = cx - BUILDING_WIDTH // 2
             east_x = cx + BUILDING_WIDTH // 2  # This is exclusive upper bound
@@ -274,7 +274,7 @@ class SunlightSimulator:
             
             # Sample points along southern edge (1m spacing)
             # BUG FIX: Sample [west_x, east_x) to match building footprint (30 cells)
-            # Building footprint is [cx - 15, cx + 15) = 30 cells
+            # Building footprint is [cx - 17, cx + 18) = 35 cells
             for sample_x in range(west_x, east_x):
                 key = (sample_x, south_y)
                 if key in point_to_daylight:

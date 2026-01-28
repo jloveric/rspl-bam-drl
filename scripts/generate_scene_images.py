@@ -38,8 +38,8 @@ from simulator.batched_sunlight import BatchedSunlightAnalyzer
 # =============================================================================
 # FIXED PHYSICAL CONSTANTS
 # =============================================================================
-BUILDING_WIDTH = 30
-BUILDING_DEPTH = 15
+BUILDING_WIDTH = 35
+BUILDING_DEPTH = 16
 
 
 def render_scene_layout(scene: Scene, save_path: str):

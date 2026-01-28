@@ -20,9 +20,9 @@ from utils.scene_loader import Scene, Obstacle, load_scene
 # FIXED PHYSICAL CONSTANTS (DO NOT MODIFY)
 # These are determined by the simulation environment
 # =============================================================================
-BUILDING_WIDTH = 30      # East-West dimension in meters
-BUILDING_DEPTH = 15      # North-South dimension in meters  
-BUILDING_HEIGHT = 54     # Height in meters
+BUILDING_WIDTH = 35      # East-West dimension in meters
+BUILDING_DEPTH = 16      # North-South dimension in meters  
+BUILDING_HEIGHT = 54     # Height in meters (3 floors × 18m = 54m)
 SAMPLING_RESOLUTION = 1.0  # Sampling point spacing in meters (1m grid)
 
 # Default site dimensions (can be overridden per-scene)
@@ -37,15 +37,15 @@ DEFAULT_SITE_HEIGHT = 200  # Site height in meters
 # =============================================================================
 def compute_valid_x_min() -> int:
     """Minimum valid X coordinate for building center."""
-    return BUILDING_WIDTH // 2  # = 15
+    return BUILDING_WIDTH // 2  # = 17
 
 def compute_valid_x_max(site_width: int) -> int:
     """Maximum valid X coordinate for building center."""
-    return site_width - BUILDING_WIDTH // 2  # e.g., 200 - 15 = 185
+    return site_width - BUILDING_WIDTH // 2  # e.g., 200 - 17 = 183
 
 def compute_valid_y_min() -> int:
     """Minimum valid Y coordinate for building center (rounded up)."""
-    return (BUILDING_DEPTH + 1) // 2  # = 8 (rounded up from 7.5)
+    return (BUILDING_DEPTH + 1) // 2  # = 8
 
 def compute_valid_y_max(site_height: int) -> int:
     """Maximum valid Y coordinate for building center (rounded down)."""
@@ -70,12 +70,16 @@ SPACING_COEFFICIENT = 1.2
 # East-West spacing: When buildings are side-by-side (overlapping N-S projections),
 # E-W spacing must equal the building frontage (building width)
 # This enforces staggered placement in the E-W direction
-MIN_SPACING_EW = BUILDING_WIDTH  # 30m - building frontage
+MIN_SPACING_EW = BUILDING_WIDTH  # 35m - building frontage
 
 # North-South spacing: When buildings overlap in E-W direction (stacked N-S),
 # N-S spacing must equal building height × spacing coefficient
 # This ensures adequate sunlight access between rows
 MIN_SPACING_NS = BUILDING_HEIGHT * SPACING_COEFFICIENT  # 54 × 1.2 = 64.8m
+
+# Corner/diagonal spacing: When buildings are diagonal (no axis overlap),
+# minimum edge spacing in both directions
+MIN_SPACING_CORNER = 13  # 13m minimum for diagonal/corner placements
 # =============================================================================
 
 
@@ -86,7 +90,7 @@ class BuildingLayoutEnv(gym.Env):
     The agent places buildings on a configurable-size site (default 200x200m), subject to:
     - Boundary constraints (buildings must fit within site)
     - No overlap between buildings
-    - E-W spacing: When buildings are side-by-side (N-S overlap), spacing >= frontage (30m)
+    - E-W spacing: When buildings are side-by-side (N-S overlap), spacing >= frontage (35m)
     - N-S spacing: When buildings are stacked (E-W overlap), spacing >= height × 1.2 (64.8m)
     - Sunlight requirements (southern edge >= 120 min daylight)
     
@@ -189,7 +193,7 @@ class BuildingLayoutEnv(gym.Env):
         self.site_height = self.scene.site_height
         
         # Compute action space parameters based on site dimensions
-        self.valid_x_min = compute_valid_x_min()  # = 15
+        self.valid_x_min = compute_valid_x_min()  # = 17
         self.valid_x_max = compute_valid_x_max(self.site_width)
         self.valid_y_min = compute_valid_y_min()  # = 8
         self.valid_y_max = compute_valid_y_max(self.site_height)
@@ -753,7 +757,7 @@ class BuildingLayoutEnv(gym.Env):
         grid = self._build_sunlight_grid(self.sunlight_sim_result)
         
         half_depth = BUILDING_DEPTH // 2  # = 7 (consistent with _place_building)
-        half_width = BUILDING_WIDTH // 2  # = 15
+        half_width = BUILDING_WIDTH // 2  # = 17
         
         total_sunlight = 0.0
         max_possible_sunlight = 480.0  # Max daylight from config (8 hours)
@@ -764,7 +768,7 @@ class BuildingLayoutEnv(gym.Env):
             facade_sunlight = []
             
             # BUG FIX: Sample 30 points to match building footprint width (30 cells)
-            # Building footprint is [bx - 15, bx + 15) = 30 cells, so sample [-15, +14]
+            # Building footprint is [bx - 17, bx + 18) = 35 cells, so sample [-17, +17]
             for dx in range(-half_width, half_width):
                 x_idx = max(0, min(self.site_width - 1, bx + dx))
                 facade_sunlight.append(grid[south_y, x_idx])
@@ -889,7 +893,7 @@ class BuildingLayoutEnv(gym.Env):
         Hard Constraints:
         1. Boundary: Building must fit within site boundaries
         2. No overlap: Buildings cannot physically overlap
-        3. E-W spacing: When side-by-side (N-S overlap), spacing >= frontage (30m)
+        3. E-W spacing: When side-by-side (N-S overlap), spacing >= frontage (35m)
         4. N-S spacing: When stacked (E-W overlap), spacing >= height × 1.2 (64.8m)
         5. Obstacle avoidance: Buildings cannot overlap with scene obstacles
         
@@ -915,8 +919,8 @@ class BuildingLayoutEnv(gym.Env):
             dy = abs(y - ey)  # Center distance North-South
             
             # Spacing = center distance - sum of half-widths
-            spacing_ew = dx - BUILDING_WIDTH  # Both buildings have width 30
-            spacing_ns = dy - BUILDING_DEPTH  # Both buildings have depth 15
+            spacing_ew = dx - BUILDING_WIDTH  # Both buildings have width 35
+            spacing_ns = dy - BUILDING_DEPTH  # Both buildings have depth 16
             
             # Check overlap (both spacings negative means overlap)
             if spacing_ew < 0 and spacing_ns < 0:
@@ -927,7 +931,7 @@ class BuildingLayoutEnv(gym.Env):
             
             if spacing_ew >= 0 and spacing_ns < 0:
                 # Buildings are side-by-side in E-W direction (N-S projections overlap)
-                # E-W spacing must be at least the building frontage (width = 30m)
+                # E-W spacing must be at least the building frontage (width = 35m)
                 if spacing_ew < MIN_SPACING_EW:
                     return False, 'insufficient_ew_spacing'
             
@@ -936,6 +940,13 @@ class BuildingLayoutEnv(gym.Env):
                 # N-S spacing must be at least height × spacing coefficient (64.8m)
                 if spacing_ns < MIN_SPACING_NS:
                     return False, 'insufficient_ns_spacing'
+            
+            if spacing_ew >= 0 and spacing_ns >= 0:
+                # Buildings are diagonal (no axis overlap)
+                # Euclidean distance between nearest corners must be >= MIN_SPACING_CORNER (13m)
+                corner_distance = math.sqrt(spacing_ew**2 + spacing_ns**2)
+                if corner_distance < MIN_SPACING_CORNER:
+                    return False, 'insufficient_corner_spacing'
         
         return True, None
     
@@ -1041,10 +1052,10 @@ class BuildingLayoutEnv(gym.Env):
         
         # Update occupancy grid
         # Use floor division for min, ceiling division for max to handle odd dimensions
-        half_w_floor = BUILDING_WIDTH // 2      # 15 for width 30
-        half_w_ceil = (BUILDING_WIDTH + 1) // 2  # 15 for width 30
-        half_d_floor = BUILDING_DEPTH // 2      # 7 for depth 15
-        half_d_ceil = (BUILDING_DEPTH + 1) // 2  # 8 for depth 15
+        half_w_floor = BUILDING_WIDTH // 2      # 17 for width 35
+        half_w_ceil = (BUILDING_WIDTH + 1) // 2  # 18 for width 35
+        half_d_floor = BUILDING_DEPTH // 2      # 8 for depth 16
+        half_d_ceil = (BUILDING_DEPTH + 1) // 2  # 8 for depth 16
         
         x_min = max(0, x - half_w_floor)
         x_max = min(self.site_width, x + half_w_ceil)
@@ -1132,7 +1143,7 @@ class BuildingLayoutEnv(gym.Env):
             mask[y_overlap_min:y_overlap_max+1, x_overlap_min:x_overlap_max+1] = 0.0
             
             # Zone 2: E-W spacing violation zone (when N-S aligned)
-            # Buildings side-by-side need MIN_SPACING_EW = 30m between edges
+            # Buildings side-by-side need MIN_SPACING_EW = 35m between edges
             # Edge spacing = center_distance - BUILDING_WIDTH, must be >= MIN_SPACING_EW
             # So center_distance must be >= BUILDING_WIDTH + MIN_SPACING_EW = 60m
             # Use ceil() to ensure mask is conservative (excludes borderline cases)
@@ -1157,6 +1168,52 @@ class BuildingLayoutEnv(gym.Env):
             x_ew_overlap_min = max(self.valid_x_min, ex - BUILDING_WIDTH + 1)
             x_ew_overlap_max = min(self.valid_x_max, ex + BUILDING_WIDTH - 1)
             mask[y_ns_min:y_ns_max+1, x_ew_overlap_min:x_ew_overlap_max+1] = 0.0
+            
+            # Zone 4: Corner spacing violation zone (when diagonal)
+            # Euclidean distance between nearest corners must be >= MIN_SPACING_CORNER (13m)
+            # This creates quarter-circle exclusion zones at each corner
+            
+            # Building corners (edges, not center)
+            corner_ne = (ex + BUILDING_WIDTH, ey + BUILDING_DEPTH)
+            corner_nw = (ex - BUILDING_WIDTH, ey + BUILDING_DEPTH)
+            corner_se = (ex + BUILDING_WIDTH, ey - BUILDING_DEPTH)
+            corner_sw = (ex - BUILDING_WIDTH, ey - BUILDING_DEPTH)
+            
+            # For each corner, exclude positions within MIN_SPACING_CORNER radius
+            # but only in the diagonal quadrant (where spacing_ew >= 0 AND spacing_ns >= 0)
+            r = MIN_SPACING_CORNER
+            
+            # NE corner: affects positions where x > ex + BUILDING_WIDTH - 1 AND y > ey + BUILDING_DEPTH - 1
+            for dy in range(r):
+                for dx in range(r):
+                    if dx*dx + dy*dy < r*r:  # Inside circle
+                        px, py = corner_ne[0] + dx, corner_ne[1] + dy
+                        if self.valid_x_min <= px <= self.valid_x_max and self.valid_y_min <= py <= self.valid_y_max:
+                            mask[py, px] = 0.0
+            
+            # NW corner: affects positions where x < ex - BUILDING_WIDTH + 1 AND y > ey + BUILDING_DEPTH - 1
+            for dy in range(r):
+                for dx in range(r):
+                    if dx*dx + dy*dy < r*r:  # Inside circle
+                        px, py = corner_nw[0] - dx, corner_nw[1] + dy
+                        if self.valid_x_min <= px <= self.valid_x_max and self.valid_y_min <= py <= self.valid_y_max:
+                            mask[py, px] = 0.0
+            
+            # SE corner: affects positions where x > ex + BUILDING_WIDTH - 1 AND y < ey - BUILDING_DEPTH + 1
+            for dy in range(r):
+                for dx in range(r):
+                    if dx*dx + dy*dy < r*r:  # Inside circle
+                        px, py = corner_se[0] + dx, corner_se[1] - dy
+                        if self.valid_x_min <= px <= self.valid_x_max and self.valid_y_min <= py <= self.valid_y_max:
+                            mask[py, px] = 0.0
+            
+            # SW corner: affects positions where x < ex - BUILDING_WIDTH + 1 AND y < ey - BUILDING_DEPTH + 1
+            for dy in range(r):
+                for dx in range(r):
+                    if dx*dx + dy*dy < r*r:  # Inside circle
+                        px, py = corner_sw[0] - dx, corner_sw[1] - dy
+                        if self.valid_x_min <= px <= self.valid_x_max and self.valid_y_min <= py <= self.valid_y_max:
+                            mask[py, px] = 0.0
         
         return mask
     
@@ -1225,9 +1282,9 @@ class BuildingLayoutEnv(gym.Env):
         
         # Pre-compute constants in index space (1m = 1 index)
         half_depth = BUILDING_DEPTH // 2  # = 7 (consistent with _place_building)
-        half_width = BUILDING_WIDTH // 2  # = 15
+        half_width = BUILDING_WIDTH // 2  # = 17
         
-        # Facade x-offsets: -15 to +14 inclusive (30 points for 30m width at 1m spacing)
+        # Facade x-offsets: -17 to +17 inclusive (35 points for 35m width at 1m spacing)
         # This matches the building footprint: x_min = x - 15, x_max = x + 15 (exclusive)
         facade_offsets = np.arange(-half_width, half_width)
         
@@ -1270,7 +1327,7 @@ class BuildingLayoutEnv(gym.Env):
         This mask enforces HARD CONSTRAINTS that CANNOT be violated:
         - Boundary constraints (buildings must fit within site)
         - No overlap between buildings
-        - E-W spacing >= building frontage (30m) when side-by-side
+        - E-W spacing >= building frontage (35m) when side-by-side
         - N-S spacing >= height × coefficient (64.8m) when stacked
         
         Returns:

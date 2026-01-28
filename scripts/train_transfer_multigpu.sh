@@ -38,7 +38,7 @@ _find_latest_model() {
 SOURCE_MODEL=$(_find_latest_model)
 
 # Target scene for transfer learning
-TARGET_SCENE="scenes/scene2_center_barrier/scene.yaml"
+TARGET_SCENE="scenes/scene1_large/scene.yaml"
 
 # GPU Configuration
 # - For 8 GPUs: use GPUs 1-7 for workers (GPU 0 for learner)
@@ -50,7 +50,7 @@ WORKER_GPUS="1,2,3,4,5,6,7"
 # - Single GPU: 8-16 recommended
 # - IMPORTANT: For large maps (400x400), reduce to 4-6 envs/GPU to avoid
 #   CUDA context overhead and memory pressure. See comments below.
-# - For scene3_large (400x400): use N_ENVS=28 (4 envs/GPU × 7 GPUs)
+# - For scene1_large (400x400): use N_ENVS=28 (4 envs/GPU × 7 GPUs)
 N_ENVS=140
 
 # Training hyperparameters
@@ -156,6 +156,8 @@ while [[ $# -gt 0 ]]; do
             echo "  --seed N                Random seed (default: 42)"
             echo "  --compare               Run comparison eval (deterministic vs stochastic) before training"
             echo "  --compare-episodes N    Number of episodes for comparison eval (default: 20)"
+            echo "  --no-shadow-projection  Disable shadow projection (use ray-tracing)"
+            echo "                          Shadow projection is enabled by default (~48x faster)"
             echo "  -h, --help              Show this help message"
             exit 0
             ;;

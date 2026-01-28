@@ -6,21 +6,21 @@ Evaluate a trained model on a different scene than it was trained on.
 This is useful for testing generalization capabilities of the learned policy.
 
 Example Usage:
-    # Evaluate scene1 model on scene2
+    # Evaluate model on scene1_large (400x400)
     python scripts/evaluate_cross_scene.py \
         --model results/phase1_20260108_150940/models/best_model.zip \
-        --scene scenes/scene2_center_barrier/scene.yaml \
+        --scene scenes/scene1_large/scene.yaml \
         --episodes 20 \
         --output-dir results/cross_scene_eval
 
     # With custom settings
     python scripts/evaluate_cross_scene.py \
         --model results/phase1_20260108_150940/models/best_model.zip \
-        --scene scenes/scene2_center_barrier/scene.yaml \
+        --scene scenes/scene1_large/scene.yaml \
         --episodes 50 \
         --max-buildings 15 \
         --seed 123 \
-        --output-dir results/scene1_on_scene2_eval
+        --output-dir results/eval_large_scene
 """
 import argparse
 import os
@@ -60,15 +60,15 @@ def parse_args():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
-  # Basic cross-scene evaluation (scene1 model on scene2)
+  # Basic evaluation on scene1_large (400x400)
   python scripts/evaluate_cross_scene.py \\
       --model results/phase1_20260108_150940/models/best_model.zip \\
-      --scene scenes/scene2_center_barrier/scene.yaml
+      --scene scenes/scene1_large/scene.yaml
 
   # Full evaluation with all options
   python scripts/evaluate_cross_scene.py \\
       --model results/phase1_20260108_150940/models/best_model.zip \\
-      --scene scenes/scene2_center_barrier/scene.yaml \\
+      --scene scenes/scene1_large/scene.yaml \\
       --episodes 50 \\
       --max-buildings 15 \\
       --seed 42 \\
@@ -89,7 +89,7 @@ Examples:
         '--scene', '-s',
         type=str,
         required=True,
-        help='Path to target scene YAML file for evaluation (e.g., scenes/scene2_center_barrier/scene.yaml)'
+        help='Path to target scene YAML file for evaluation (e.g., scenes/scene1_large/scene.yaml)'
     )
     
     # Optional arguments
