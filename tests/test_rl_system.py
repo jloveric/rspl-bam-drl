@@ -59,18 +59,22 @@ if constants_ok:
 
 # Test 3: Verify action space dimensions (using helper functions)
 print("\n[Test 3] Verifying action space dimensions...")
-# For default 200x200 site
-VALID_X_MIN = compute_valid_x_min()  # 15
-VALID_X_MAX = compute_valid_x_max(DEFAULT_SITE_WIDTH)  # 185
+# For default 200x200 site with building 35m x 16m:
+# valid_x_min = 35 // 2 = 17
+# valid_x_max = 200 - 17 = 183
+# valid_y_min = (16 + 1) // 2 = 8
+# valid_y_max = 200 - 8 = 192
+VALID_X_MIN = compute_valid_x_min()  # 17
+VALID_X_MAX = compute_valid_x_max(DEFAULT_SITE_WIDTH)  # 183
 VALID_Y_MIN = compute_valid_y_min()  # 8
 VALID_Y_MAX = compute_valid_y_max(DEFAULT_SITE_HEIGHT)  # 192
-NUM_VALID_X = VALID_X_MAX - VALID_X_MIN + 1  # 171
+NUM_VALID_X = VALID_X_MAX - VALID_X_MIN + 1  # 167
 NUM_VALID_Y = VALID_Y_MAX - VALID_Y_MIN + 1  # 185
 TOTAL_ACTIONS = compute_action_space_size(DEFAULT_SITE_WIDTH, DEFAULT_SITE_HEIGHT)
 
-expected_x_range = 171  # [15, 185] inclusive
+expected_x_range = 167  # [17, 183] inclusive
 expected_y_range = 185  # [8, 192] inclusive
-expected_actions = expected_x_range * expected_y_range  # 31,635
+expected_actions = expected_x_range * expected_y_range  # 30,895
 
 if NUM_VALID_X == expected_x_range and NUM_VALID_Y == expected_y_range:
     print(f"  [PASS] Valid X range: {NUM_VALID_X} positions [{VALID_X_MIN}, {VALID_X_MAX}]")
@@ -81,12 +85,14 @@ else:
     print(f"         Got {NUM_VALID_X}x{NUM_VALID_Y}={TOTAL_ACTIONS}")
 
 # Also verify for 400x400 site
-VALID_X_MAX_400 = compute_valid_x_max(400)  # 385
+# valid_x_max = 400 - 17 = 383
+# valid_y_max = 400 - 8 = 392
+VALID_X_MAX_400 = compute_valid_x_max(400)  # 383
 VALID_Y_MAX_400 = compute_valid_y_max(400)  # 392
-NUM_VALID_X_400 = VALID_X_MAX_400 - VALID_X_MIN + 1  # 371
+NUM_VALID_X_400 = VALID_X_MAX_400 - VALID_X_MIN + 1  # 367
 NUM_VALID_Y_400 = VALID_Y_MAX_400 - VALID_Y_MIN + 1  # 385
 TOTAL_ACTIONS_400 = compute_action_space_size(400, 400)
-expected_actions_400 = 371 * 385  # 142,835
+expected_actions_400 = 367 * 385  # 141,295
 
 if TOTAL_ACTIONS_400 == expected_actions_400:
     print(f"  [PASS] 400x400 site: {TOTAL_ACTIONS_400} actions (expected {expected_actions_400})")
@@ -144,11 +150,12 @@ except Exception as e:
 # Test 7: Test action-to-coordinate mapping
 print("\n[Test 7] Testing action-to-coordinate mapping...")
 # Use environment's total_actions for last action test
+# With BUILDING_WIDTH=35: valid_x_min=17, valid_x_max=183, num_valid_x=167
 env_total_actions = env.total_actions
 test_cases = [
-    (0, (15, 8)),           # First action -> first valid coordinate
-    (170, (185, 8)),        # Last x at first y
-    (171, (15, 9)),         # First x at second y
+    (0, (17, 8)),           # First action -> first valid coordinate
+    (166, (183, 8)),        # Last x at first y (167 positions: 0-166)
+    (167, (17, 9)),         # First x at second y
     (env_total_actions - 1, (env.valid_x_max, env.valid_y_max)),  # Last action
 ]
 mapping_ok = True
@@ -173,12 +180,14 @@ if reverse_ok:
 
 # Test 9: Test constraint validation - boundary
 print("\n[Test 9] Testing boundary constraint validation...")
+# With BUILDING_WIDTH=35, BUILDING_DEPTH=16:
+# valid_x_min=17, valid_x_max=183, valid_y_min=8, valid_y_max=192
 boundary_tests = [
     ((100, 100), True, "center of site"),
-    ((15, 8), True, "min valid corner"),
-    ((185, 192), True, "max valid corner"),
-    ((14, 100), False, "x too small"),
-    ((186, 100), False, "x too large"),
+    ((17, 8), True, "min valid corner"),
+    ((183, 192), True, "max valid corner"),
+    ((16, 100), False, "x too small"),
+    ((184, 100), False, "x too large"),
     ((100, 7), False, "y too small"),
     ((100, 193), False, "y too large"),
 ]
@@ -460,7 +469,8 @@ try:
         assert obs_400.shape == (4, 400, 400), f"Expected obs shape (4, 400, 400), got {obs_400.shape}"
         
         # Verify action space
-        expected_actions_400 = 371 * 385  # 142,835
+        # With BUILDING_WIDTH=35: valid_x_max=383, num_valid_x=367
+        expected_actions_400 = 367 * 385  # 141,295
         assert env_400.total_actions == expected_actions_400, \
             f"Expected {expected_actions_400} actions, got {env_400.total_actions}"
         assert env_400.action_space.n == expected_actions_400, \
