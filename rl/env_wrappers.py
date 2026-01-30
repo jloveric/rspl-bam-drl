@@ -10,7 +10,7 @@ with 'spawn' start method, so we need them in a separate importable module.
 """
 import math
 import numpy as np
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional, Tuple
 
 # Import the base environment and constants
 from envs.building_layout_env import (
@@ -112,6 +112,31 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
         """Restore the environment from pickle."""
         self.__dict__.update(state)
     
+    def _normalize_buildings_with_rotation(
+        self,
+        buildings: List[Any],
+    ) -> List[Tuple[int, int, float]]:
+        """
+        Normalize building tuples to include rotation.
+        
+        Args:
+            buildings: List of (x, y) or (x, y, rotation_deg) tuples
+        
+        Returns:
+            List of (x, y, rotation_deg) tuples
+        """
+        normalized = []
+        for building in buildings:
+            if building is None:
+                continue
+            if len(building) >= 3:
+                x, y, rotation = building[0], building[1], building[2]
+            else:
+                x, y = building[0], building[1]
+                rotation = self.rotation_default_deg
+            normalized.append((int(x), int(y), float(rotation)))
+        return normalized
+    
     def step(self, action):
         # If in deferred simulation mode, delegate to step_deferred
         if getattr(self, 'deferred_simulation', False):
@@ -122,7 +147,7 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
         
         # Add exploration bonus for placing in underused quadrants
         if info.get('placement_valid', False) and len(self.buildings) > 0:
-            bx, by = self.buildings[-1]
+            bx, by = self.buildings[-1][:2]
             quadrant = self._get_quadrant(bx, by)
             
             # Bonus inversely proportional to quadrant usage (use local EMA)
@@ -272,9 +297,10 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
                 if pos_len < 2:
                     continue  # Skip entries with fewer than 2 elements
                 x, y = int(pos[0]), int(pos[1])
+                rotation = float(pos[2]) if pos_len >= 3 else float(self.rotation_default_deg)
                 # Basic bounds check
                 if 0 <= x < self.site_width and 0 <= y < self.site_height:
-                    validated_layout.append((x, y))
+                    validated_layout.append((x, y, rotation))
             
             self._reference_layout = validated_layout
             self._reference_building_count = building_count if validated_layout else 0
@@ -296,10 +322,10 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
         
         # Check if this position is close to any reference position not yet placed
         min_distance = float('inf')
-        for ref_x, ref_y in self._reference_layout:
+        for ref_x, ref_y, _rot in self._reference_layout:
             # Skip positions that might already be placed (approximately)
             already_placed = False
-            for bx, by in self.buildings[:-1]:  # Exclude current placement
+            for bx, by, _rot in self.buildings[:-1]:  # Exclude current placement
                 if abs(bx - ref_x) < 5 and abs(by - ref_y) < 5:
                     already_placed = True
                     break
@@ -323,7 +349,7 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
         
         # Count buildings per quadrant
         counts = [0, 0, 0, 0]
-        for bx, by in self.buildings:
+        for bx, by, _rot in self.buildings:
             q = self._get_quadrant(bx, by)
             counts[q] += 1
         
@@ -371,7 +397,13 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
         
         return obs, info
     
-    def _check_placement_validity_against(self, x: int, y: int, existing_buildings: list) -> tuple:
+    def _check_placement_validity_against(
+        self,
+        x: int,
+        y: int,
+        existing_buildings: List[Any],
+        rotation_deg: Optional[float] = None,
+    ) -> tuple:
         """
         Check if a building placement is valid against a hypothetical list of buildings.
         
@@ -381,58 +413,21 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
         Args:
             x: Proposed building center X coordinate
             y: Proposed building center Y coordinate
-            existing_buildings: List of (x, y) tuples representing existing buildings
+            existing_buildings: List of (x, y) or (x, y, rotation_deg) tuples
+            rotation_deg: Proposed rotation angle in degrees (optional)
         
         Returns:
             (is_valid, failure_reason) tuple
         """
-        # 1. Boundary check
-        if not (self.valid_x_min <= x <= self.valid_x_max and self.valid_y_min <= y <= self.valid_y_max):
-            return False, 'out_of_bounds'
+        rotation_value = self.rotation_default_deg if rotation_deg is None else rotation_deg
+        normalized_buildings = self._normalize_buildings_with_rotation(existing_buildings)
         
-        # 2. Check against scene obstacles (CRITICAL: prevents collision with obstacles)
-        # BUG FIX: Safely handle case where scene might not be initialized after unpickling
-        scene_obstacles = getattr(self, 'scene', None)
-        if scene_obstacles is not None:
-            scene_obstacles = getattr(scene_obstacles, 'obstacles', [])
-        else:
-            scene_obstacles = []
-        for obstacle in scene_obstacles:
-            if obstacle.overlaps_building(x, y, BUILDING_WIDTH, BUILDING_DEPTH):
-                return False, 'obstacle_collision'
-        
-        # 3 & 4. Check against existing buildings
-        for (ex, ey) in existing_buildings:
-            dx = abs(x - ex)  # Center distance East-West
-            dy = abs(y - ey)  # Center distance North-South
-            
-            # Spacing = center distance - sum of half-widths
-            spacing_ew = dx - BUILDING_WIDTH  # Both buildings have width 35
-            spacing_ns = dy - BUILDING_DEPTH  # Both buildings have depth 16
-            
-            # Check overlap (both spacings negative means overlap)
-            if spacing_ew < 0 and spacing_ns < 0:
-                return False, 'overlap'
-            
-            # Check minimum spacing constraints when buildings are aligned
-            if spacing_ew >= 0 and spacing_ns < 0:
-                # Buildings are side-by-side in E-W direction
-                if spacing_ew < MIN_SPACING_EW:
-                    return False, 'insufficient_ew_spacing'
-            
-            if spacing_ns >= 0 and spacing_ew < 0:
-                # Buildings are stacked in N-S direction
-                if spacing_ns < MIN_SPACING_NS:
-                    return False, 'insufficient_ns_spacing'
-            
-            if spacing_ew >= 0 and spacing_ns >= 0:
-                # Buildings are diagonal (no axis overlap)
-                # Euclidean distance between nearest corners must be >= MIN_SPACING_CORNER (13m)
-                corner_distance = math.sqrt(spacing_ew**2 + spacing_ns**2)
-                if corner_distance < MIN_SPACING_CORNER:
-                    return False, 'insufficient_corner_spacing'
-        
-        return True, None
+        original_buildings = self.buildings
+        self.buildings = normalized_buildings
+        try:
+            return self._check_placement_validity(x, y, rotation_value)
+        finally:
+            self.buildings = original_buildings
     
     def _try_guided_start(self, obs, info):
         """
@@ -488,11 +483,14 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
             temp_buildings = []  # Track buildings for validity checks
             for pos in start_positions:
                 x, y = int(pos[0]), int(pos[1])
+                rotation = float(pos[2]) if len(pos) >= 3 else float(self.rotation_default_deg)
                 # Check geometric validity against temp_buildings (no state modification)
-                is_valid, _ = self._check_placement_validity_against(x, y, temp_buildings)
+                is_valid, _ = self._check_placement_validity_against(
+                    x, y, temp_buildings, rotation_deg=rotation
+                )
                 if is_valid:
-                    valid_positions.append((x, y))
-                    temp_buildings.append((x, y))
+                    valid_positions.append((x, y, rotation))
+                    temp_buildings.append((x, y, rotation))
             
             if not valid_positions:
                 # No valid positions - rollback
@@ -689,18 +687,9 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
     
     def _update_grids_for_buildings(self, buildings):
         """Update occupancy and height grids for given buildings."""
-        half_w_floor = BUILDING_WIDTH // 2
-        half_w_ceil = (BUILDING_WIDTH + 1) // 2
-        half_d_floor = BUILDING_DEPTH // 2
-        half_d_ceil = (BUILDING_DEPTH + 1) // 2
-        
-        for x, y in buildings:
-            x_min = max(0, x - half_w_floor)
-            x_max = min(self.site_width, x + half_w_ceil)
-            y_min = max(0, y - half_d_floor)
-            y_max = min(self.site_height, y + half_d_ceil)
-            self.occupancy_grid[y_min:y_max, x_min:x_max] = 1.0
-            self.height_grid[y_min:y_max, x_min:x_max] = BUILDING_HEIGHT / 100.0
+        normalized = self._normalize_buildings_with_rotation(buildings)
+        for x, y, rotation in normalized:
+            self._apply_building_to_grids(x, y, rotation, occupied=True)
     
     def _validate_layout_sunlight_batch(self, buildings):
         """
@@ -727,20 +716,25 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
         
         # Check each building's sunlight using the batch result
         valid_buildings = []
-        for idx, (x, y) in enumerate(buildings):
+        for idx, building in enumerate(buildings):
+            if len(building) >= 3:
+                x, y, rotation = building[0], building[1], building[2]
+            else:
+                x, y = building[0], building[1]
+                rotation = self.rotation_default_deg
             edge_daylight = southern_edge_daylight.get(idx, [])
             if edge_daylight:
                 min_daylight = min(edge_daylight)
                 if min_daylight >= self.min_daylight:
-                    valid_buildings.append((x, y))
+                    valid_buildings.append((x, y, rotation))
             else:
                 # No data - need to check individually (fallback)
-                test_buildings = valid_buildings + [(x, y)]
+                test_buildings = valid_buildings + [(x, y, rotation)]
                 is_ok, _ = self.simulator.check_sunlight_requirement(
                     test_buildings, min_daylight=self.min_daylight, building_index=len(valid_buildings)
                 )
                 if is_ok:
-                    valid_buildings.append((x, y))
+                    valid_buildings.append((x, y, rotation))
         
         return valid_buildings
     
@@ -779,7 +773,7 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
         
         # Add exploration bonus for placing in underused quadrants
         if info.get('placement_valid', False) and len(self.buildings) > 0:
-            bx, by = self.buildings[-1]
+            bx, by = self.buildings[-1][:2]
             quadrant = self._get_quadrant(bx, by)
             
             usage = self._local_quadrant_ema[quadrant]

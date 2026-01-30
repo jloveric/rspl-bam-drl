@@ -19,7 +19,7 @@ import torch
 import numpy as np
 import yaml
 from pathlib import Path
-from typing import List, Tuple, Dict, Any, Optional, TYPE_CHECKING
+from typing import List, Tuple, Dict, Any, Optional, TYPE_CHECKING, Union
 
 if TYPE_CHECKING:
     from utils.scene_loader import Obstacle
@@ -143,23 +143,36 @@ class BatchedSunlightAnalyzer:
         center_y: float,
         width: float,
         depth: float,
-        height: float
+        height: float,
+        rotation_deg: float = 0.0,
     ) -> torch.Tensor:
         """Create a box mesh (12 triangles) for a building or obstacle."""
         half_w = width / 2
         half_d = depth / 2
         
-        # 8 vertices
+        # 8 vertices around origin
         vertices = torch.tensor([
-            [center_x - half_w, center_y - half_d, 0],
-            [center_x + half_w, center_y - half_d, 0],
-            [center_x + half_w, center_y + half_d, 0],
-            [center_x - half_w, center_y + half_d, 0],
-            [center_x - half_w, center_y - half_d, height],
-            [center_x + half_w, center_y - half_d, height],
-            [center_x + half_w, center_y + half_d, height],
-            [center_x - half_w, center_y + half_d, height],
+            [-half_w, -half_d, 0],
+            [half_w, -half_d, 0],
+            [half_w, half_d, 0],
+            [-half_w, half_d, 0],
+            [-half_w, -half_d, height],
+            [half_w, -half_d, height],
+            [half_w, half_d, height],
+            [-half_w, half_d, height],
         ], dtype=self.dtype, device=self.device)
+        
+        if rotation_deg != 0.0:
+            rad = torch.deg2rad(torch.tensor(rotation_deg, device=self.device, dtype=self.dtype))
+            cos_r = torch.cos(rad)
+            sin_r = torch.sin(rad)
+            x = vertices[:, 0]
+            y = vertices[:, 1]
+            vertices[:, 0] = x * cos_r - y * sin_r
+            vertices[:, 1] = x * sin_r + y * cos_r
+        
+        vertices[:, 0] += center_x
+        vertices[:, 1] += center_y
         
         # 12 triangles (6 faces, 2 triangles each)
         faces = [
@@ -177,6 +190,28 @@ class BatchedSunlightAnalyzer:
         ])
         
         return triangles  # (12, 3, 3)
+    
+    def _parse_building(
+        self,
+        building: Union[Tuple[int, int], Tuple[int, int, float]]
+    ) -> Tuple[float, float, float]:
+        """Parse building tuple into (x, y, rotation_deg)."""
+        if len(building) >= 3:
+            x, y, rotation = building
+            return float(x), float(y), float(rotation)
+        x, y = building
+        return float(x), float(y), 0.0
+    
+    def _has_rotations(
+        self,
+        all_buildings: List[List[Union[Tuple[int, int], Tuple[int, int, float]]]]
+    ) -> bool:
+        """Check if any building has a non-zero rotation."""
+        for env_buildings in all_buildings:
+            for building in env_buildings:
+                if len(building) >= 3 and float(building[2]) != 0.0:
+                    return True
+        return False
     
     def _compute_obstacle_covered_mask(self) -> torch.Tensor:
         """Compute mask of points covered by obstacles (computed once)."""
@@ -435,7 +470,7 @@ class BatchedSunlightAnalyzer:
     def _apply_shadow_for_buildings(
         self,
         blocked_rays: torch.Tensor,      # (n_envs, num_points, num_rays) bool
-        building_positions: List[List[Tuple[int, int]]],
+        building_positions: List[List[Union[Tuple[int, int], Tuple[int, int, float]]]],
     ) -> None:
         """
         Apply shadow templates for all buildings across all environments.
@@ -447,7 +482,8 @@ class BatchedSunlightAnalyzer:
             building_positions: List of building position lists per environment
         """
         for env_idx, buildings in enumerate(building_positions):
-            for (bx, by) in buildings:
+            for building in buildings:
+                bx, by, _rot = self._parse_building(building)
                 self._apply_shadow_single_building(blocked_rays[env_idx], bx, by)
     
     def _apply_shadow_single_building(
@@ -491,7 +527,7 @@ class BatchedSunlightAnalyzer:
     
     def _apply_shadow_vectorized(
         self,
-        building_positions: List[List[Tuple[int, int]]],
+        building_positions: List[List[Union[Tuple[int, int], Tuple[int, int, float]]]],
     ) -> torch.Tensor:
         """
         Vectorized shadow application for all environments.
@@ -517,7 +553,8 @@ class BatchedSunlightAnalyzer:
                 continue
             
             # Process all buildings for this environment
-            for (bx, by) in buildings:
+            for building in buildings:
+                bx, by, _rot = self._parse_building(building)
                 # For each ray, apply the shadow template
                 for ray_idx in range(self.num_rays):
                     n_cells = self._shadow_counts[ray_idx].item()
@@ -546,7 +583,7 @@ class BatchedSunlightAnalyzer:
     
     def _apply_shadow_gpu(
         self,
-        building_positions: List[List[Tuple[int, int]]],
+        building_positions: List[List[Union[Tuple[int, int], Tuple[int, int, float]]]],
     ) -> torch.Tensor:
         """
         Fully GPU-parallel shadow application using broadcast + scatter.
@@ -580,7 +617,8 @@ class BatchedSunlightAnalyzer:
         # Format: (total_buildings, 3) -> [env_idx, bx, by]
         all_buildings_list = []
         for env_idx, buildings in enumerate(building_positions):
-            for bx, by in buildings:
+            for building in buildings:
+                bx, by, _rot = self._parse_building(building)
                 all_buildings_list.append([env_idx, bx, by])
         
         if not all_buildings_list:
@@ -720,14 +758,14 @@ class BatchedSunlightAnalyzer:
     
     def _create_batched_building_meshes(
         self,
-        all_buildings: List[List[Tuple[int, int]]]
+        all_buildings: List[List[Union[Tuple[int, int], Tuple[int, int, float]]]]
     ) -> Tuple[torch.Tensor, torch.Tensor, int]:
         """
         Create batched triangle meshes for all environments' buildings.
         
         Args:
             all_buildings: List of building lists, one per environment
-                          all_buildings[i] = [(x1,y1), (x2,y2), ...] for env i
+                          all_buildings[i] = [(x1,y1,rot?), ...] for env i
         
         Returns:
             triangles: (n_envs, max_triangles, 3, 3) padded tensor
@@ -761,11 +799,13 @@ class BatchedSunlightAnalyzer:
         
         # Fill in building triangles for each environment
         for env_idx, buildings in enumerate(all_buildings):
-            for bldg_idx, (cx, cy) in enumerate(buildings):
+            for bldg_idx, building in enumerate(buildings):
+                cx, cy, rotation = self._parse_building(building)
                 # Create mesh for this building
                 mesh = self._create_box_mesh(
                     float(cx), float(cy),
-                    self.building_width, self.building_depth, self.building_height
+                    self.building_width, self.building_depth, self.building_height,
+                    rotation_deg=rotation
                 )  # (12, 3, 3)
                 
                 # Place in batched tensor
@@ -778,7 +818,7 @@ class BatchedSunlightAnalyzer:
     
     def _compute_building_covered_masks(
         self,
-        all_buildings: List[List[Tuple[int, int]]]
+        all_buildings: List[List[Union[Tuple[int, int], Tuple[int, int, float]]]]
     ) -> torch.Tensor:
         """
         Compute masks of points covered by buildings for each environment.
@@ -799,11 +839,22 @@ class BatchedSunlightAnalyzer:
         half_d = self.building_depth / 2
         
         for env_idx, buildings in enumerate(all_buildings):
-            for (cx, cy) in buildings:
+            for building in buildings:
+                cx, cy, rotation = self._parse_building(building)
                 rel_x = self.ground_points[:, 0] - cx
                 rel_y = self.ground_points[:, 1] - cy
                 
-                inside = (torch.abs(rel_x) <= half_w + 1e-6) & (torch.abs(rel_y) <= half_d + 1e-6)
+                if rotation != 0.0:
+                    rad = torch.deg2rad(torch.tensor(rotation, device=self.device, dtype=self.dtype))
+                    cos_r = torch.cos(rad)
+                    sin_r = torch.sin(rad)
+                    local_x = rel_x * cos_r + rel_y * sin_r
+                    local_y = -rel_x * sin_r + rel_y * cos_r
+                else:
+                    local_x = rel_x
+                    local_y = rel_y
+                
+                inside = (torch.abs(local_x) <= half_w + 1e-6) & (torch.abs(local_y) <= half_d + 1e-6)
                 covered_masks[env_idx] = covered_masks[env_idx] | inside
         
         return covered_masks
@@ -908,7 +959,7 @@ class BatchedSunlightAnalyzer:
     
     def analyze_batched(
         self,
-        all_buildings: List[List[Tuple[int, int]]],
+        all_buildings: List[List[Union[Tuple[int, int], Tuple[int, int, float]]]],
     ) -> List[np.ndarray]:
         """
         Analyze sunlight for all environments in ONE GPU call.
@@ -917,13 +968,16 @@ class BatchedSunlightAnalyzer:
         
         Args:
             all_buildings: List of building lists, one per environment.
-                          all_buildings[i] = [(x1,y1), (x2,y2), ...] for env i
+                          all_buildings[i] = [(x1,y1,rot?), ...] for env i
         
         Returns:
             List of (grid_size, grid_size) numpy arrays with sunlight duration per point
         """
         assert len(all_buildings) == self.n_envs, \
             f"Expected {self.n_envs} building lists, got {len(all_buildings)}"
+
+        if self._has_rotations(all_buildings):
+            raise ValueError("Shadow projection does not support rotated buildings")
         
         # Step 1: Create batched building meshes
         building_triangles, building_valid_mask, max_buildings = \
@@ -1037,7 +1091,7 @@ class BatchedSunlightAnalyzer:
     
     def get_sunlight_matrices(
         self,
-        all_buildings: List[List[Tuple[int, int]]]
+        all_buildings: List[List[Union[Tuple[int, int], Tuple[int, int, float]]]]
     ) -> List[np.ndarray]:
         """
         Convenience method matching SunlightSimulator.get_sunlight_matrix() interface.
@@ -1056,7 +1110,7 @@ class BatchedSunlightAnalyzer:
     
     def analyze_batched_shadow(
         self,
-        all_buildings: List[List[Tuple[int, int]]],
+        all_buildings: List[List[Union[Tuple[int, int], Tuple[int, int, float]]]],
     ) -> List[np.ndarray]:
         """
         Analyze sunlight using shadow projection (fast algorithm).
@@ -1071,7 +1125,7 @@ class BatchedSunlightAnalyzer:
         
         Args:
             all_buildings: List of building lists, one per environment.
-                          all_buildings[i] = [(x1,y1), (x2,y2), ...] for env i
+                          all_buildings[i] = [(x1,y1,rot?), ...] for env i
         
         Returns:
             List of (grid_size, grid_size) numpy arrays with sunlight duration per point
@@ -1108,7 +1162,7 @@ class BatchedSunlightAnalyzer:
     
     def validate_algorithms(
         self,
-        all_buildings: List[List[Tuple[int, int]]],
+        all_buildings: List[List[Union[Tuple[int, int], Tuple[int, int, float]]]],
         tolerance: float = 5.0,
     ) -> Tuple[bool, float, Dict[str, Any]]:
         """
@@ -1133,6 +1187,8 @@ class BatchedSunlightAnalyzer:
         time_rt = time.time() - start_rt
         
         # Run shadow projection algorithm
+        if self._has_rotations(all_buildings):
+            raise ValueError("Shadow projection validation does not support rotations")
         start_sp = time.time()
         results_shadow = self.analyze_batched_shadow(all_buildings)
         time_sp = time.time() - start_sp

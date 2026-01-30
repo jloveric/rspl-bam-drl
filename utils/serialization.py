@@ -7,13 +7,13 @@ import os
 import json
 import pickle
 from datetime import datetime
-from typing import List, Tuple, Dict, Any, Optional
+from typing import List, Tuple, Dict, Any, Optional, Union
 
 import numpy as np
 
 
 def save_layout(
-    buildings: List[Tuple[int, int]],
+    buildings: List[Union[Tuple[int, int], Tuple[int, int, float]]],
     filepath: str,
     metadata: Optional[Dict[str, Any]] = None,
 ) -> None:
@@ -21,12 +21,21 @@ def save_layout(
     Save a building layout to a JSON file.
     
     Args:
-        buildings: List of (x, y) building center coordinates
+        buildings: List of (x, y) or (x, y, rotation_deg) tuples
         filepath: Path to save the layout
         metadata: Optional metadata dictionary
     """
+    serialized_buildings = []
+    for building in buildings:
+        if len(building) >= 3:
+            x, y, rotation = building[0], building[1], building[2]
+            serialized_buildings.append({'x': int(x), 'y': int(y), 'rotation': float(rotation)})
+        else:
+            x, y = building[0], building[1]
+            serialized_buildings.append({'x': int(x), 'y': int(y)})
+    
     data = {
-        'buildings': [{'x': int(x), 'y': int(y)} for x, y in buildings],
+        'buildings': serialized_buildings,
         'num_buildings': len(buildings),
         'saved_at': datetime.now().isoformat(),
     }
@@ -41,7 +50,9 @@ def save_layout(
         json.dump(data, f, indent=2)
 
 
-def load_layout(filepath: str) -> Tuple[List[Tuple[int, int]], Dict[str, Any]]:
+def load_layout(
+    filepath: str
+) -> Tuple[List[Union[Tuple[int, int], Tuple[int, int, float]]], Dict[str, Any]]:
     """
     Load a building layout from a JSON file.
     
@@ -54,7 +65,12 @@ def load_layout(filepath: str) -> Tuple[List[Tuple[int, int]], Dict[str, Any]]:
     with open(filepath, 'r') as f:
         data = json.load(f)
     
-    buildings = [(b['x'], b['y']) for b in data['buildings']]
+    buildings = []
+    for building in data['buildings']:
+        if 'rotation' in building:
+            buildings.append((building['x'], building['y'], building['rotation']))
+        else:
+            buildings.append((building['x'], building['y']))
     metadata = data.get('metadata', {})
     metadata['num_buildings'] = data['num_buildings']
     metadata['saved_at'] = data.get('saved_at')
@@ -197,19 +213,20 @@ def _make_serializable(obj: Any) -> Any:
 
 
 def export_layout_for_grasshopper(
-    buildings: List[Tuple[int, int]],
+    buildings: List[Union[Tuple[int, int], Tuple[int, int, float]]],
     filepath: str,
 ) -> None:
     """
     Export a building layout in a format suitable for Grasshopper.
     
     Args:
-        buildings: List of (x, y) building center coordinates
+        buildings: List of (x, y) or (x, y, rotation_deg) tuples
         filepath: Path to save the export file
     """
     # Format matching test.py building_dict structure
+    coords = [list(building) for building in buildings]
     data = {
-        'coords': list(buildings),
+        'coords': coords,
         'plot': [[0, 0], [0, 200], [200, 200], [200, 0]],
         'num_buildings': len(buildings),
     }
@@ -220,7 +237,9 @@ def export_layout_for_grasshopper(
         json.dump(data, f, indent=2)
 
 
-def import_layout_from_grasshopper(filepath: str) -> List[Tuple[int, int]]:
+def import_layout_from_grasshopper(
+    filepath: str
+) -> List[Union[Tuple[int, int], Tuple[int, int, float]]]:
     """
     Import a building layout from a Grasshopper export file.
     
@@ -228,7 +247,7 @@ def import_layout_from_grasshopper(filepath: str) -> List[Tuple[int, int]]:
         filepath: Path to the import file
     
     Returns:
-        List of (x, y) building center coordinates
+        List of (x, y) or (x, y, rotation_deg) tuples
     """
     with open(filepath, 'r') as f:
         data = json.load(f)
@@ -269,7 +288,7 @@ class LayoutDatabase:
     
     def add_layout(
         self,
-        buildings: List[Tuple[int, int]],
+        buildings: List[Union[Tuple[int, int], Tuple[int, int, float]]],
         reward: float,
         source: str = 'unknown',
         tags: Optional[List[str]] = None,
@@ -279,7 +298,7 @@ class LayoutDatabase:
         Add a layout to the database.
         
         Args:
-            buildings: List of building center coordinates
+            buildings: List of building center coordinates (optionally with rotation)
             reward: Associated reward
             source: Source of the layout (e.g., 'training', 'evaluation')
             tags: Optional list of tags
@@ -290,9 +309,18 @@ class LayoutDatabase:
         """
         layout_id = len(self.data['layouts'])
         
+        serialized_buildings = []
+        for building in buildings:
+            if len(building) >= 3:
+                x, y, rotation = building[0], building[1], building[2]
+                serialized_buildings.append({'x': int(x), 'y': int(y), 'rotation': float(rotation)})
+            else:
+                x, y = building[0], building[1]
+                serialized_buildings.append({'x': int(x), 'y': int(y)})
+        
         entry = {
             'id': layout_id,
-            'buildings': [{'x': int(x), 'y': int(y)} for x, y in buildings],
+            'buildings': serialized_buildings,
             'num_buildings': len(buildings),
             'reward': float(reward),
             'source': source,

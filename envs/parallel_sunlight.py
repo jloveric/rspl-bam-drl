@@ -9,7 +9,7 @@ This dramatically improves GPU utilization when training with multiple environme
 """
 import torch
 import numpy as np
-from typing import List, Tuple, Dict, Any, Optional
+from typing import List, Tuple, Dict, Any, Optional, Union
 from pathlib import Path
 import os
 import sys
@@ -115,10 +115,56 @@ class ParallelSunlightSimulator:
         
         points = torch.stack([xx.flatten(), yy.flatten(), zz.flatten()], dim=1)
         return points
+
+    def _split_buildings(
+        self,
+        buildings: List[Union[Tuple[int, int], Tuple[int, int, float]]],
+    ) -> Tuple[List[Tuple[int, int]], Optional[List[float]]]:
+        """Split building tuples into centers and rotations."""
+        if not buildings:
+            return [], None
+        first = buildings[0]
+        if len(first) >= 3:
+            centers = [(int(x), int(y)) for x, y, _ in buildings]
+            rotations = [float(r) for _, _, r in buildings]
+            return centers, rotations
+        centers = [(int(x), int(y)) for x, y in buildings]
+        return centers, None
+
+    def _get_south_facade_samples(
+        self,
+        x: int,
+        y: int,
+        rotation_deg: float,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Get sample indices along the south facade of a rotated building."""
+        half_depth = int(self.building_depth // 2)
+        half_width = int(self.building_width // 2)
+        facade_offsets = np.arange(-half_width, half_width, dtype=np.float32)
+        local_y = -(half_depth + 1.0)
+
+        if rotation_deg != 0.0:
+            rad = np.deg2rad(rotation_deg)
+            cos_r = np.cos(rad)
+            sin_r = np.sin(rad)
+        else:
+            cos_r = 1.0
+            sin_r = 0.0
+
+        offset_x = facade_offsets * cos_r - local_y * sin_r
+        offset_y = facade_offsets * sin_r + local_y * cos_r
+
+        sample_x = np.rint(x + offset_x).astype(int)
+        sample_y = np.rint(y + offset_y).astype(int)
+
+        sample_x = np.clip(sample_x, 0, self.site_width - 1)
+        sample_y = np.clip(sample_y, 0, self.site_height - 1)
+
+        return sample_x, sample_y
     
     def batch_simulate(
         self, 
-        all_buildings: List[List[Tuple[int, int]]],
+        all_buildings: List[List[Union[Tuple[int, int], Tuple[int, int, float]]]],
         return_grids: bool = True
     ) -> List[np.ndarray]:
         """
@@ -126,7 +172,7 @@ class ParallelSunlightSimulator:
         
         Args:
             all_buildings: List of building lists, one per environment.
-                          all_buildings[i] = [(x1,y1), (x2,y2), ...] for env i
+                          all_buildings[i] = [(x1,y1,rot?), ...] for env i
             return_grids: If True, return 2D grids. If False, return raw counts.
         
         Returns:
@@ -157,7 +203,10 @@ class ParallelSunlightSimulator:
         
         return results
     
-    def _simulate_single(self, buildings: List[Tuple[int, int]]) -> np.ndarray:
+    def _simulate_single(
+        self,
+        buildings: List[Union[Tuple[int, int], Tuple[int, int, float]]]
+    ) -> np.ndarray:
         """Simulate sunlight for a single environment's buildings."""
         from simulator.sunlight_analysis import SunlightAnalyzer
         
@@ -177,8 +226,10 @@ class ParallelSunlightSimulator:
                 os.chdir(original_cwd)
         
         # Run analysis
+        centers, rotations = self._split_buildings(buildings)
         visible_counts = self._analyzer.analyze(
-            buildings, 
+            centers,
+            rotations=rotations,
             obstacles=self.obstacles,
             quiet=True
         )
@@ -194,7 +245,7 @@ class ParallelSunlightSimulator:
     
     def check_sunlight_valid(
         self,
-        all_buildings: List[List[Tuple[int, int]]],
+        all_buildings: List[List[Union[Tuple[int, int], Tuple[int, int, float]]]],
         min_daylight: float = 120.0
     ) -> List[Tuple[bool, List[float]]]:
         """
@@ -219,18 +270,16 @@ class ParallelSunlightSimulator:
             min_values = []
             all_valid = True
             
-            for (cx, cy) in buildings:
-                south_y = int(cy - self.building_depth / 2)
-                south_y = max(0, min(self.site_height - 1, south_y))
+            for building in buildings:
+                if len(building) >= 3:
+                    cx, cy, rotation = building[0], building[1], building[2]
+                else:
+                    cx, cy = building[0], building[1]
+                    rotation = 0.0
                 
-                x_min = int(cx - self.building_width / 2)
-                x_max = int(cx + self.building_width / 2)
-                x_min = max(0, x_min)
-                x_max = min(self.site_width, x_max)
-                
-                # Get sunlight at southern facade
-                facade_sunlight = grid[south_y, x_min:x_max]
-                min_val = float(np.min(facade_sunlight)) if len(facade_sunlight) > 0 else 0.0
+                sample_x, sample_y = self._get_south_facade_samples(cx, cy, rotation)
+                facade_sunlight = grid[sample_y, sample_x]
+                min_val = float(np.min(facade_sunlight)) if facade_sunlight.size > 0 else 0.0
                 
                 min_values.append(min_val)
                 if min_val < min_daylight:

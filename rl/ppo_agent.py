@@ -307,6 +307,13 @@ class PPOAgent:
                 'use_mock_simulation': True,
                 'max_buildings': 10,
                 'render_mode': None,
+                'rotation': {
+                    'enabled': False,
+                    'min_deg': -45.0,
+                    'max_deg': 45.0,
+                    'step_deg': 5.0,
+                    'default_deg': 0.0,
+                },
             },
             'penalty': {
                 'window_k': 50,       # Window size for invalid_rate calculation
@@ -353,6 +360,11 @@ class PPOAgent:
                 max_buildings=env_config.get('max_buildings', 10),
                 use_mock_simulation=env_config.get('use_mock_simulation', True),
                 render_mode=env_config.get('render_mode', None),
+                rotation_enabled=env_config.get('rotation', {}).get('enabled', False),
+                rotation_min_deg=env_config.get('rotation', {}).get('min_deg', -45.0),
+                rotation_max_deg=env_config.get('rotation', {}).get('max_deg', 45.0),
+                rotation_step_deg=env_config.get('rotation', {}).get('step_deg', 5.0),
+                rotation_default_deg=env_config.get('rotation', {}).get('default_deg', 0.0),
                 # Dynamic penalty hyperparameters
                 penalty_window_k=penalty_config.get('window_k', 50),
                 penalty_alpha=penalty_config.get('alpha', 1.0),

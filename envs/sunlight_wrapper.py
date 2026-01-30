@@ -9,7 +9,7 @@ import os
 import numpy as np
 import torch
 from pathlib import Path
-from typing import List, Tuple, Dict, Any, Optional, TYPE_CHECKING
+from typing import List, Tuple, Dict, Any, Optional, TYPE_CHECKING, Union
 
 # Add parent directory to path to import simulator module
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -104,7 +104,7 @@ class SunlightSimulator:
         
         # Cache for simulation results (with size limits)
         self._last_result: Optional[Dict[str, Any]] = None
-        self._last_buildings: Optional[List[Tuple[int, int]]] = None
+        self._last_buildings: Optional[List[Union[Tuple[int, int], Tuple[int, int, float]]]] = None
         self._last_visible_counts: Optional[List[int]] = None
         
         # Memory management
@@ -154,7 +154,76 @@ class SunlightSimulator:
             for count in visible_counts
         ]
     
-    def run_simulation(self, building_centers: List[Tuple[int, int]]) -> Dict[str, Any]:
+    def _split_buildings(
+        self,
+        building_centers: List[Union[Tuple[int, int], Tuple[int, int, float]]]
+    ) -> Tuple[List[Tuple[int, int]], Optional[List[float]]]:
+        """
+        Split building tuples into centers and rotations.
+        
+        Args:
+            building_centers: List of (x, y) or (x, y, rotation_deg) tuples
+        
+        Returns:
+            Tuple of (centers, rotations) where rotations is None if not provided
+        """
+        if not building_centers:
+            return [], None
+        
+        first = building_centers[0]
+        if len(first) >= 3:
+            centers = [(int(x), int(y)) for x, y, _ in building_centers]
+            rotations = [float(r) for _, _, r in building_centers]
+            return centers, rotations
+        
+        centers = [(int(x), int(y)) for x, y in building_centers]
+        return centers, None
+    
+    def _get_south_facade_samples(
+        self,
+        x: int,
+        y: int,
+        rotation_deg: float,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        Get sampling indices along the south facade of a rotated building.
+        
+        Args:
+            x: Building center X coordinate
+            y: Building center Y coordinate
+            rotation_deg: Rotation angle in degrees
+        
+        Returns:
+            Tuple of (sample_x, sample_y) integer arrays
+        """
+        half_depth = BUILDING_DEPTH // 2
+        half_width = BUILDING_WIDTH // 2
+        facade_offsets = np.arange(-half_width, half_width, dtype=np.float32)
+        local_y = -(half_depth + 1.0)
+        
+        if rotation_deg != 0.0:
+            rad = np.deg2rad(rotation_deg)
+            cos_r = np.cos(rad)
+            sin_r = np.sin(rad)
+        else:
+            cos_r = 1.0
+            sin_r = 0.0
+        
+        offset_x = facade_offsets * cos_r - local_y * sin_r
+        offset_y = facade_offsets * sin_r + local_y * cos_r
+        
+        sample_x = np.rint(x + offset_x).astype(int)
+        sample_y = np.rint(y + offset_y).astype(int)
+        
+        sample_x = np.clip(sample_x, 0, self.site_width - 1)
+        sample_y = np.clip(sample_y, 0, self.site_height - 1)
+        
+        return sample_x, sample_y
+    
+    def run_simulation(
+        self,
+        building_centers: List[Union[Tuple[int, int], Tuple[int, int, float]]]
+    ) -> Dict[str, Any]:
         """
         Run sunlight simulation for the given building placements.
         
@@ -162,8 +231,8 @@ class SunlightSimulator:
         calculations. Obstacles cast shadows but don't have sunlight requirements.
         
         Args:
-            building_centers: List of (x, y) tuples representing building center 
-                            coordinates in meters. [0,0] is southwest corner.
+            building_centers: List of (x, y) or (x, y, rotation_deg) tuples.
+                            Coordinates in meters. [0,0] is southwest corner.
                             First value is East-West, second is North-South.
         
         Returns:
@@ -174,11 +243,15 @@ class SunlightSimulator:
                 - 'southern_edge_daylight': Dict mapping building index to list of
                   daylight values at southern edge sampling points
         """
-        # Convert numpy int64 to Python int
-        coords = [(int(x), int(y)) for x, y in building_centers]
+        coords, rotations = self._split_buildings(building_centers)
         
         # Run the GPU-accelerated analysis with obstacles
-        visible_counts = self.analyzer.analyze(coords, obstacles=self.obstacles, quiet=True)
+        visible_counts = self.analyzer.analyze(
+            coords,
+            rotations=rotations,
+            obstacles=self.obstacles,
+            quiet=True
+        )
         
         # Convert to duration
         time_values = self._visible_counts_to_duration(visible_counts)
@@ -201,7 +274,9 @@ class SunlightSimulator:
         
         # Extract southern edge daylight values for each building
         result['southern_edge_daylight'] = self._extract_southern_edge_daylight(
-            building_centers, result
+            coords,
+            rotations,
+            result
         )
         
         # Periodic GPU memory cleanup
@@ -212,8 +287,9 @@ class SunlightSimulator:
         return result
     
     def _extract_southern_edge_daylight(
-        self, 
-        building_centers: List[Tuple[int, int]], 
+        self,
+        building_centers: List[Union[Tuple[int, int], Tuple[int, int, float]]],
+        rotations: Optional[List[float]],
         sim_result: Dict[str, Any]
     ) -> Dict[int, List[float]]:
         """
@@ -222,7 +298,8 @@ class SunlightSimulator:
         The southern edge is at y = center_y - BUILDING_DEPTH/2.
         
         Args:
-            building_centers: List of (x, y) building center coordinates
+            building_centers: List of (x, y) or (x, y, rotation_deg) tuples
+            rotations: Optional list of rotation angles per building
             sim_result: Result dictionary from simulation
         
         Returns:
@@ -249,34 +326,12 @@ class SunlightSimulator:
         
         # For each building, find southern edge sampling points
         for idx, (cx, cy) in enumerate(building_centers):
-            # Southern edge y-coordinate - sample OUTSIDE the building's south edge
-            # Building footprint Y range: [cy - BUILDING_DEPTH//2, cy + (BUILDING_DEPTH+1)//2)
-            # To check sunlight on the south facade, we sample ONE ROW SOUTH of the building
-            # This ensures we're checking sunlight that reaches the building's south face,
-            # not points that are UNDER the building (which would be blocked by it).
-            # 
-            # BUG FIX: Previously sampled at (cy - BUILDING_DEPTH//2) which is INSIDE the
-            # building footprint. When the building is placed, those points get 0 sunlight
-            # because they're blocked by the building itself!
-            south_y = cy - BUILDING_DEPTH // 2 - 1  # One row SOUTH of building footprint
-            south_y = max(0, south_y)  # Clamp to grid bounds
+            rotation = rotations[idx] if rotations else 0.0
+            sample_x, sample_y = self._get_south_facade_samples(cx, cy, rotation)
             
-            # X range of building footprint (use floor division for consistency)
-            # Building footprint is [cx - 17, cx + 18) = 35 cells
-            # So west_x = cx - 15, east_x = cx + 15 (exclusive in range())
-            west_x = cx - BUILDING_WIDTH // 2
-            east_x = cx + BUILDING_WIDTH // 2  # This is exclusive upper bound
-            west_x = max(0, west_x)
-            east_x = min(self.site_width, east_x)  # Use site_width (not hardcoded)
-            
-            # Collect daylight values at southern edge
             edge_daylight = []
-            
-            # Sample points along southern edge (1m spacing)
-            # BUG FIX: Sample [west_x, east_x) to match building footprint (30 cells)
-            # Building footprint is [cx - 17, cx + 18) = 35 cells
-            for sample_x in range(west_x, east_x):
-                key = (sample_x, south_y)
+            for sx, sy in zip(sample_x, sample_y):
+                key = (int(sx), int(sy))
                 if key in point_to_daylight:
                     edge_daylight.append(point_to_daylight[key])
             
@@ -286,7 +341,7 @@ class SunlightSimulator:
     
     def check_sunlight_requirement(
         self, 
-        building_centers: List[Tuple[int, int]],
+        building_centers: List[Union[Tuple[int, int], Tuple[int, int, float]]],
         min_daylight: float = 120.0,
         building_index: Optional[int] = None
     ) -> Tuple[bool, Dict[int, float]]:
@@ -296,7 +351,7 @@ class SunlightSimulator:
         Checks the sunlight at the southern edge of the specified building.
         
         Args:
-            building_centers: List of building center coordinates
+            building_centers: List of (x, y) or (x, y, rotation_deg) tuples
             min_daylight: Minimum required daylight in minutes (default 120)
             building_index: If provided, only check this specific building.
                           If None, check all buildings.
@@ -308,6 +363,7 @@ class SunlightSimulator:
         """
         # Run simulation
         result = self.run_simulation(building_centers)
+        centers, rotations = self._split_buildings(building_centers)
         
         # Get southern edge daylight from result
         southern_edge = result.get('southern_edge_daylight', {})
@@ -319,10 +375,10 @@ class SunlightSimulator:
         if building_index is not None:
             indices_to_check = [building_index]
         else:
-            indices_to_check = range(len(building_centers))
+            indices_to_check = range(len(centers))
         
         for idx in indices_to_check:
-            if idx >= len(building_centers):
+            if idx >= len(centers):
                 continue
             
             edge_daylight = southern_edge.get(idx, [])
@@ -334,28 +390,23 @@ class SunlightSimulator:
                     all_valid = False
             else:
                 # No data at southern edge - check using grid lookup
-                cx, cy = building_centers[idx]
-                # Sample SOUTH of the building's footprint (consistent with _extract_southern_edge_daylight)
-                # BUG FIX: Sample one row south of building to avoid checking points under the building
-                south_y = cy - BUILDING_DEPTH // 2 - 1
-                south_y = max(0, south_y)
+                cx, cy = centers[idx]
+                rotation = rotations[idx] if rotations else 0.0
                 
-                # Build point lookup from last result
                 simulate_points = result.get('simulate_point', [])
                 time_values = result.get('time', [])
-                
-                # FIX: Use correct tolerance matching building footprint
-                # Building X footprint is [cx - 15, cx + 15), so points from cx-15 to cx+14
-                # Use half_width - 1 = 14 for symmetric check, with +1 tolerance for floating point
-                half_width = BUILDING_WIDTH // 2
-                nearby_values = []
+                point_to_daylight = {}
                 for i, point in enumerate(simulate_points):
                     if i < len(time_values):
-                        px, py = round(point[0]), round(point[1])
-                        # X tolerance: within building footprint (+1 for boundary)
-                        # Y tolerance: within 1 cell of south edge (for slight simulation misalignment)
-                        if abs(px - cx) <= half_width and abs(py - south_y) <= 1:
-                            nearby_values.append(time_values[i])
+                        key = (round(point[0]), round(point[1]))
+                        point_to_daylight[key] = time_values[i]
+                
+                sample_x, sample_y = self._get_south_facade_samples(cx, cy, rotation)
+                nearby_values = []
+                for sx, sy in zip(sample_x, sample_y):
+                    key = (int(sx), int(sy))
+                    if key in point_to_daylight:
+                        nearby_values.append(point_to_daylight[key])
                 
                 if nearby_values:
                     min_val = min(nearby_values)
@@ -363,20 +414,19 @@ class SunlightSimulator:
                     if min_val < min_daylight:
                         all_valid = False
                 else:
-                    # No data found - consider valid (first building has no shadows)
                     min_values[idx] = self.max_duration
         
         return all_valid, min_values
     
     def get_sunlight_matrix(
         self, 
-        building_centers: List[Tuple[int, int]]
+        building_centers: List[Union[Tuple[int, int], Tuple[int, int, float]]]
     ) -> np.ndarray:
         """
         Get a 2D sunlight matrix for the entire site.
         
         Args:
-            building_centers: List of building center coordinates
+            building_centers: List of (x, y) or (x, y, rotation_deg) tuples
         
         Returns:
             2D numpy array of shape (site_height, site_width) where each cell 
@@ -424,13 +474,15 @@ class SunlightSimulator:
 
 
 # Convenience function for direct import
-def run_simulation(building_centers: List[Tuple[int, int]], 
-                   obstacles: Optional[List['Obstacle']] = None) -> Dict[str, Any]:
+def run_simulation(
+        building_centers: List[Union[Tuple[int, int], Tuple[int, int, float]]],
+    obstacles: Optional[List['Obstacle']] = None
+) -> Dict[str, Any]:
     """
     Convenience function to run sunlight simulation.
     
     Args:
-        building_centers: List of (x, y) building center coordinates
+        building_centers: List of (x, y) or (x, y, rotation_deg) tuples
         obstacles: Optional list of scene obstacles that cast shadows
     
     Returns:

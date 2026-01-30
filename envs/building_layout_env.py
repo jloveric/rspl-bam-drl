@@ -51,11 +51,15 @@ def compute_valid_y_max(site_height: int) -> int:
     """Maximum valid Y coordinate for building center (rounded down)."""
     return site_height - (BUILDING_DEPTH + 1) // 2  # e.g., 200 - 8 = 192
 
-def compute_action_space_size(site_width: int, site_height: int) -> int:
+def compute_action_space_size(
+    site_width: int,
+    site_height: int,
+    num_rotations: int = 1,
+) -> int:
     """Compute total number of discrete actions for given site dimensions."""
     num_valid_x = compute_valid_x_max(site_width) - compute_valid_x_min() + 1
     num_valid_y = compute_valid_y_max(site_height) - compute_valid_y_min() + 1
-    return num_valid_x * num_valid_y
+    return num_valid_x * num_valid_y * max(num_rotations, 1)
 # =============================================================================
 
 
@@ -104,9 +108,10 @@ class BuildingLayoutEnv(gym.Env):
         - Channel 3: Valid action mask grid (1=valid placement, 0=invalid)
     
     Action Space:
-        Discrete(num_valid_x * num_valid_y) - Each action maps to a valid grid cell (x, y)
-        For 200x200 site: 31,635 actions
-        For 400x400 site: 142,835 actions
+        Discrete(num_valid_x * num_valid_y * num_rotations)
+        - Each action maps to (x, y, rotation_deg)
+        - Rotation is optional and can be disabled via config; when disabled,
+          only the default rotation is allowed via action masking.
     """
     
     metadata = {'render_modes': ['human', 'rgb_array']}
@@ -118,6 +123,12 @@ class BuildingLayoutEnv(gym.Env):
         valid_reward: float = 1.0,
         use_mock_simulation: bool = False,
         render_mode: Optional[str] = None,
+        # Optional rotation action
+        rotation_enabled: bool = False,
+        rotation_min_deg: float = -45.0,
+        rotation_max_deg: float = 45.0,
+        rotation_step_deg: float = 5.0,
+        rotation_default_deg: float = 0.0,
         # Dynamic penalty hyperparameters
         penalty_window_k: int = 50,
         penalty_alpha: float = 1.0,
@@ -146,6 +157,11 @@ class BuildingLayoutEnv(gym.Env):
             valid_reward: Reward for valid placement
             use_mock_simulation: If True, use mock sunlight data (for testing)
             render_mode: Rendering mode ('human' or 'rgb_array')
+            rotation_enabled: If True, include rotation in the action space
+            rotation_min_deg: Minimum rotation angle in degrees (inclusive)
+            rotation_max_deg: Maximum rotation angle in degrees (inclusive)
+            rotation_step_deg: Rotation discretization step in degrees
+            rotation_default_deg: Default rotation angle when rotation is disabled
             penalty_window_k: Window size K for invalid_rate calculation
             penalty_alpha: Weight for invalid_rate^2 term in penalty
             penalty_gamma: Weight for 1/remain term in penalty
@@ -170,6 +186,11 @@ class BuildingLayoutEnv(gym.Env):
         self.valid_reward = valid_reward
         self.use_mock_simulation = use_mock_simulation
         self.render_mode = render_mode
+        self.rotation_enabled = rotation_enabled
+        self.rotation_min_deg = rotation_min_deg
+        self.rotation_max_deg = rotation_max_deg
+        self.rotation_step_deg = rotation_step_deg
+        self.rotation_default_deg = rotation_default_deg
         self.phase2_mode = phase2_mode
         self.force_cpu = force_cpu
         self.scene_path = scene_path
@@ -199,7 +220,22 @@ class BuildingLayoutEnv(gym.Env):
         self.valid_y_max = compute_valid_y_max(self.site_height)
         self.num_valid_x = self.valid_x_max - self.valid_x_min + 1
         self.num_valid_y = self.valid_y_max - self.valid_y_min + 1
-        self.total_actions = self.num_valid_x * self.num_valid_y
+        self.num_positions = self.num_valid_x * self.num_valid_y
+
+        # Rotation setup
+        self.rotation_angles = self._build_rotation_angles(
+            rotation_min_deg,
+            rotation_max_deg,
+            rotation_step_deg,
+        )
+        self.num_rotations = len(self.rotation_angles)
+        self.rotation_index_map = {
+            self._normalize_rotation_deg(angle): idx
+            for idx, angle in enumerate(self.rotation_angles)
+        }
+        self.default_rotation_index = self._get_rotation_index(rotation_default_deg)
+
+        self.total_actions = self.num_positions * self.num_rotations
         
         # Dynamic penalty hyperparameters
         self.K = penalty_window_k
@@ -235,11 +271,11 @@ class BuildingLayoutEnv(gym.Env):
             dtype=np.float32
         )
         
-        # Define action space: Discrete with valid positions only
+        # Define action space: Discrete with valid positions and rotations
         self.action_space = spaces.Discrete(self.total_actions)
         
         # State variables (initialized in reset)
-        self.buildings: List[Tuple[int, int]] = []
+        self.buildings: List[Tuple[int, int, float]] = []
         self.occupancy_grid: np.ndarray = None
         self.height_grid: np.ndarray = None
         self.sunlight_grid: np.ndarray = None
@@ -250,6 +286,7 @@ class BuildingLayoutEnv(gym.Env):
         self.invalid_history: List[bool] = []  # Track validity of last K actions
         self.initial_valid_count: int = 0  # |C_valid_initially|
         self.action_mask_1d: np.ndarray = None  # 1D action mask for MaskablePPO
+        self.rotation_allowed_mask: np.ndarray = self._build_rotation_allowed_mask()
         
         
         # Sunlight feasibility mask components
@@ -313,6 +350,42 @@ class BuildingLayoutEnv(gym.Env):
             self._deferred_placement_valid = False
         if not hasattr(self, '_deferred_failure_reason'):
             self._deferred_failure_reason = None
+
+        # Restore rotation configuration if missing
+        if not hasattr(self, 'rotation_enabled'):
+            self.rotation_enabled = False
+        if not hasattr(self, 'rotation_min_deg'):
+            self.rotation_min_deg = -45.0
+        if not hasattr(self, 'rotation_max_deg'):
+            self.rotation_max_deg = 45.0
+        if not hasattr(self, 'rotation_step_deg'):
+            self.rotation_step_deg = 5.0
+        if not hasattr(self, 'rotation_default_deg'):
+            self.rotation_default_deg = 0.0
+        if not hasattr(self, 'rotation_angles'):
+            self.rotation_angles = self._build_rotation_angles(
+                self.rotation_min_deg,
+                self.rotation_max_deg,
+                self.rotation_step_deg,
+            )
+        if not hasattr(self, 'num_rotations'):
+            self.num_rotations = len(self.rotation_angles)
+        if not hasattr(self, 'rotation_index_map'):
+            self.rotation_index_map = {
+                self._normalize_rotation_deg(angle): idx
+                for idx, angle in enumerate(self.rotation_angles)
+            }
+        if not hasattr(self, 'default_rotation_index'):
+            self.default_rotation_index = self._get_rotation_index(self.rotation_default_deg)
+        if not hasattr(self, 'num_positions'):
+            self.num_positions = self.num_valid_x * self.num_valid_y
+        if not hasattr(self, 'total_actions'):
+            self.total_actions = self.num_positions * self.num_rotations
+        self.rotation_allowed_mask = self._build_rotation_allowed_mask()
+
+        # Ensure action space matches total_actions
+        if not hasattr(self, 'action_space') or getattr(self.action_space, 'n', None) != self.total_actions:
+            self.action_space = spaces.Discrete(self.total_actions)
         
         # Recreate the simulator with same settings, obstacles, site dimensions, and CUDA stream
         from envs.sunlight_wrapper import SunlightSimulator
@@ -359,7 +432,6 @@ class BuildingLayoutEnv(gym.Env):
         self.occupancy_grid = np.zeros((self.site_height, self.site_width), dtype=np.float32)
         self.height_grid = np.zeros((self.site_height, self.site_width), dtype=np.float32)
         self.sunlight_grid = np.ones((self.site_height, self.site_width), dtype=np.float32)  # Full sunlight initially
-        self.valid_mask = self._compute_valid_mask()
         
         # Run initial simulation (no buildings) and compute sunlight feasibility
         # This also includes obstacle shadows in the sunlight grid
@@ -383,9 +455,14 @@ class BuildingLayoutEnv(gym.Env):
             self.sunlight_sim_result = {'simulate_point': [], 'time': []}
             self.sunlight_feasibility_mask = np.ones(self.total_actions, dtype=bool)
         
-        # Compute combined action mask: geometric AND sunlight
+        # Compute combined action mask: geometric AND sunlight AND rotation availability
         geometric_mask = self._compute_geometric_mask_1d()
-        self.action_mask_1d = geometric_mask & self.sunlight_feasibility_mask
+        self.valid_mask = self._build_valid_mask_from_geometric_mask(geometric_mask)
+        self.action_mask_1d = (
+            geometric_mask
+            & self.sunlight_feasibility_mask
+            & self.rotation_allowed_mask
+        )
         self.initial_valid_count = int(np.sum(self.action_mask_1d))
         
         # Initialize reward tracking for new episode
@@ -423,7 +500,7 @@ class BuildingLayoutEnv(gym.Env):
         - Terminal bonus at episode end
         
         Args:
-            action: Discrete action index (0 to 31634)
+            action: Discrete action index (0 to total_actions - 1)
         
         Returns:
             observation: New observation after action
@@ -467,12 +544,12 @@ class BuildingLayoutEnv(gym.Env):
             }
             return observation, terminal_reward, True, False, info
         
-        # Decode action to (x, y) coordinates
-        x, y = self._action_to_coords(action)
+        # Decode action to (x, y, rotation) coordinates
+        x, y, rotation_deg = self._action_to_coords(action)
         
         # With action masking, both geometric and sunlight constraints should pass.
         # These checks are safety fallbacks in case masking fails.
-        is_geom_valid, failure_reason = self._check_placement_validity(x, y)
+        is_geom_valid, failure_reason = self._check_placement_validity(x, y, rotation_deg)
         placement_valid = False
         
         if not is_geom_valid:
@@ -490,16 +567,17 @@ class BuildingLayoutEnv(gym.Env):
             }
         else:
             # Geometric constraints pass - check sunlight as safety fallback
-            sunlight_valid = self._check_sunlight_requirement(x, y)
+            sunlight_valid = self._check_sunlight_requirement(x, y, rotation_deg)
             
             if sunlight_valid:
                 # Valid placement - update state
-                self._place_building(x, y)
+                self._place_building(x, y, rotation_deg)
                 self.invalid_history.append(False)
                 placement_valid = True
                 info = {
                     'placement_valid': True,
                     'building_center': (x, y),
+                    'rotation_deg': rotation_deg,
                     'num_buildings': len(self.buildings)
                 }
                 
@@ -514,7 +592,7 @@ class BuildingLayoutEnv(gym.Env):
                 self.invalid_history.append(True)
                 
                 # Mark this position as sunlight-infeasible to prevent repeated attempts
-                action_idx = self._coords_to_action(x, y)
+                action_idx = self._coords_to_action(x, y, rotation_deg)
                 self.sunlight_feasibility_mask[action_idx] = False
                 
                 info = {
@@ -523,10 +601,14 @@ class BuildingLayoutEnv(gym.Env):
                     'num_buildings': len(self.buildings),
                 }
         
-        # Update combined action mask: geometric AND sunlight
-        self.valid_mask = self._compute_valid_mask()
+        # Update combined action mask: geometric AND sunlight AND rotation availability
         geometric_mask = self._compute_geometric_mask_1d()
-        self.action_mask_1d = geometric_mask & self.sunlight_feasibility_mask
+        self.valid_mask = self._build_valid_mask_from_geometric_mask(geometric_mask)
+        self.action_mask_1d = (
+            geometric_mask
+            & self.sunlight_feasibility_mask
+            & self.rotation_allowed_mask
+        )
         
         # Compute remain ratio based on combined mask
         current_valid_count = int(np.sum(self.action_mask_1d))
@@ -706,7 +788,7 @@ class BuildingLayoutEnv(gym.Env):
         # Divide site into 4 quadrants: SW, SE, NW, NE
         quadrant_counts = [0, 0, 0, 0]
         
-        for (bx, by) in self.buildings:
+        for (bx, by, _rot) in self.buildings:
             qx = 1 if bx >= self.site_width / 2 else 0
             qy = 1 if by >= self.site_height / 2 else 0
             quadrant_counts[qx + 2 * qy] += 1
@@ -743,7 +825,7 @@ class BuildingLayoutEnv(gym.Env):
             # Buildings in the south get more "sunlight"
             # Note: Y=0 is south, Y=site_height is north in the coordinate system
             total_score = 0.0
-            for (bx, by) in self.buildings:
+            for (bx, by, _rot) in self.buildings:
                 # Lower y (more south) = better sunlight exposure
                 position_score = 1.0 - (by / self.site_height)
                 total_score += position_score
@@ -756,32 +838,18 @@ class BuildingLayoutEnv(gym.Env):
         # Build sunlight grid from simulation result
         grid = self._build_sunlight_grid(self.sunlight_sim_result)
         
-        half_depth = BUILDING_DEPTH // 2  # = 7 (consistent with _place_building)
-        half_width = BUILDING_WIDTH // 2  # = 17
-        
         total_sunlight = 0.0
         max_possible_sunlight = 480.0  # Max daylight from config (8 hours)
         
-        for (bx, by) in self.buildings:
-            # Sample sunlight at the building's south facade
-            south_y = max(0, min(self.site_height - 1, by - half_depth))
-            facade_sunlight = []
+        for (bx, by, brot) in self.buildings:
+            sample_x, sample_y = self._get_south_facade_samples(bx, by, brot)
+            facade_sunlight = grid[sample_y, sample_x]
             
-            # BUG FIX: Sample 30 points to match building footprint width (30 cells)
-            # Building footprint is [bx - 17, bx + 18) = 35 cells, so sample [-17, +17]
-            for dx in range(-half_width, half_width):
-                x_idx = max(0, min(self.site_width - 1, bx + dx))
-                facade_sunlight.append(grid[south_y, x_idx])
-            
-            # BUG FIX: Handle empty facade_sunlight list to avoid min() ValueError
-            if facade_sunlight:
-                # Use minimum sunlight along the facade (constraint-like)
-                min_facade_sunlight = min(facade_sunlight)
-                # Normalize to 0-1 based on max possible
+            if facade_sunlight.size > 0:
+                min_facade_sunlight = float(np.min(facade_sunlight))
                 normalized = min(1.0, min_facade_sunlight / max_possible_sunlight)
                 total_sunlight += normalized
             else:
-                # Edge case: no valid facade samples, use default mid-value
                 total_sunlight += 0.5
         
         return total_sunlight / len(self.buildings)
@@ -852,37 +920,387 @@ class BuildingLayoutEnv(gym.Env):
         
         return terminal_reward
     
-    def _action_to_coords(self, action: int) -> Tuple[int, int]:
+    def _normalize_rotation_deg(self, rotation_deg: float) -> float:
+        """Normalize rotation angle for consistent lookup keys."""
+        return float(round(rotation_deg, 6))
+    
+    def _build_rotation_angles(
+        self,
+        min_deg: float,
+        max_deg: float,
+        step_deg: float,
+    ) -> List[float]:
         """
-        Convert discrete action index to (x, y) coordinates.
+        Build the list of discretized rotation angles (inclusive endpoints).
+        
+        Args:
+            min_deg: Minimum rotation angle (inclusive)
+            max_deg: Maximum rotation angle (inclusive)
+            step_deg: Step size in degrees
+        
+        Returns:
+            List of rotation angles in degrees
+        """
+        if step_deg <= 0:
+            raise ValueError("rotation_step_deg must be > 0")
+        if max_deg < min_deg:
+            raise ValueError("rotation_max_deg must be >= rotation_min_deg")
+        
+        steps = int(round((max_deg - min_deg) / step_deg))
+        angles = [min_deg + i * step_deg for i in range(steps + 1)]
+        return [self._normalize_rotation_deg(angle) for angle in angles]
+    
+    def _get_rotation_index(self, rotation_deg: float) -> int:
+        """
+        Get rotation index for a given angle.
+        
+        Args:
+            rotation_deg: Rotation angle in degrees
+        
+        Returns:
+            Rotation index in self.rotation_angles
+        """
+        normalized = self._normalize_rotation_deg(rotation_deg)
+        if normalized not in self.rotation_index_map:
+            raise ValueError(f"Rotation angle {rotation_deg} is not in rotation_angles")
+        return self.rotation_index_map[normalized]
+    
+    def _build_rotation_allowed_mask(self) -> np.ndarray:
+        """
+        Build a mask that enables only allowed rotation actions.
+        
+        Returns:
+            1D boolean mask of length total_actions
+        """
+        allowed = np.zeros(self.total_actions, dtype=bool)
+        if self.num_rotations == 0:
+            return allowed
+        if self.rotation_enabled:
+            allowed[:] = True
+            return allowed
+        
+        start_idx = self.default_rotation_index * self.num_positions
+        allowed[start_idx:start_idx + self.num_positions] = True
+        return allowed
+    
+    def _action_to_coords(self, action: int) -> Tuple[int, int, float]:
+        """
+        Convert discrete action index to (x, y, rotation) coordinates.
         
         Args:
             action: Discrete action index
         
         Returns:
-            (x, y) building center coordinates in meters
+            (x, y, rotation_deg) building center coordinates and rotation
         """
-        x = (action % self.num_valid_x) + self.valid_x_min
-        y = (action // self.num_valid_x) + self.valid_y_min
-        return x, y
+        rotation_idx = action // self.num_positions
+        position_idx = action % self.num_positions
+        x = (position_idx % self.num_valid_x) + self.valid_x_min
+        y = (position_idx // self.num_valid_x) + self.valid_y_min
+        rotation_deg = self.rotation_angles[rotation_idx]
+        return x, y, rotation_deg
     
-    def _coords_to_action(self, x: int, y: int) -> int:
+    def _coords_to_action(self, x: int, y: int, rotation_deg: float) -> int:
         """
-        Convert (x, y) coordinates to discrete action index.
+        Convert (x, y, rotation) coordinates to discrete action index.
         
         Args:
             x: X coordinate (East-West)
             y: Y coordinate (North-South)
+            rotation_deg: Rotation angle in degrees
         
         Returns:
             Discrete action index
         """
-        return (y - self.valid_y_min) * self.num_valid_x + (x - self.valid_x_min)
+        rotation_idx = self._get_rotation_index(rotation_deg)
+        position_idx = (y - self.valid_y_min) * self.num_valid_x + (x - self.valid_x_min)
+        return rotation_idx * self.num_positions + position_idx
+    
+    def _get_rotated_corners(
+        self,
+        x: float,
+        y: float,
+        rotation_deg: float,
+    ) -> np.ndarray:
+        """
+        Get the 2D corners of a rotated building footprint.
+        
+        Args:
+            x: Building center X coordinate
+            y: Building center Y coordinate
+            rotation_deg: Rotation angle in degrees (CCW)
+        
+        Returns:
+            (4, 2) array of corners in world coordinates
+        """
+        half_w = BUILDING_WIDTH / 2.0
+        half_d = BUILDING_DEPTH / 2.0
+        corners = np.array([
+            [-half_w, -half_d],
+            [half_w, -half_d],
+            [half_w, half_d],
+            [-half_w, half_d],
+        ], dtype=np.float32)
+        
+        if rotation_deg != 0.0:
+            rad = math.radians(rotation_deg)
+            cos_r = math.cos(rad)
+            sin_r = math.sin(rad)
+            rot = np.array([
+                [cos_r, -sin_r],
+                [sin_r, cos_r],
+            ], dtype=np.float32)
+            corners = corners @ rot.T
+        
+        corners[:, 0] += float(x)
+        corners[:, 1] += float(y)
+        return corners
+    
+    def _get_obstacle_corners(self, obstacle: Obstacle) -> np.ndarray:
+        """Get axis-aligned corners for an obstacle."""
+        half_w = obstacle.width / 2.0
+        half_d = obstacle.depth / 2.0
+        return np.array([
+            [obstacle.x - half_w, obstacle.y - half_d],
+            [obstacle.x + half_w, obstacle.y - half_d],
+            [obstacle.x + half_w, obstacle.y + half_d],
+            [obstacle.x - half_w, obstacle.y + half_d],
+        ], dtype=np.float32)
+    
+    def _compute_aabb(self, corners: np.ndarray) -> Tuple[float, float, float, float]:
+        """Compute axis-aligned bounding box from corners."""
+        min_x = float(np.min(corners[:, 0]))
+        max_x = float(np.max(corners[:, 0]))
+        min_y = float(np.min(corners[:, 1]))
+        max_y = float(np.max(corners[:, 1]))
+        return min_x, max_x, min_y, max_y
+    
+    def _interval_gap(
+        self,
+        min_a: float,
+        max_a: float,
+        min_b: float,
+        max_b: float,
+    ) -> float:
+        """Compute non-negative gap between two 1D intervals."""
+        return max(min_b - max_a, min_a - max_b, 0.0)
+
+    def _get_extreme_vertex_index(
+        self,
+        corners: np.ndarray,
+        axis_index: int,
+        use_max: bool,
+        tie_axis_index: int,
+        tie_use_max: bool,
+    ) -> int:
+        """Get index of extreme vertex with deterministic tie-break."""
+        best_idx = 0
+        best_value = float(corners[0][axis_index])
+        best_tie = float(corners[0][tie_axis_index])
+        for i in range(1, len(corners)):
+            value = float(corners[i][axis_index])
+            tie_value = float(corners[i][tie_axis_index])
+            if use_max:
+                better = value > best_value
+                tie_better = tie_value > best_tie if tie_use_max else tie_value < best_tie
+                if better or (value == best_value and tie_better):
+                    best_value = value
+                    best_tie = tie_value
+                    best_idx = i
+            else:
+                better = value < best_value
+                tie_better = tie_value > best_tie if tie_use_max else tie_value < best_tie
+                if better or (value == best_value and tie_better):
+                    best_value = value
+                    best_tie = tie_value
+                    best_idx = i
+        return best_idx
+
+    def _get_chain_between_indices(
+        self,
+        corners: np.ndarray,
+        start_idx: int,
+        end_idx: int,
+        forward: bool,
+    ) -> np.ndarray:
+        """Get polygon chain between indices (inclusive)."""
+        n = len(corners)
+        indices = []
+        idx = start_idx
+        while True:
+            indices.append(idx)
+            if idx == end_idx:
+                break
+            idx = (idx + (1 if forward else -1)) % n
+        return corners[np.array(indices, dtype=int)]
+
+    def _get_north_south_chains(self, corners: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """Return (north_chain, south_chain) between west/east extremes."""
+        west_idx = self._get_extreme_vertex_index(
+            corners, axis_index=0, use_max=False, tie_axis_index=1, tie_use_max=False
+        )
+        east_idx = self._get_extreme_vertex_index(
+            corners, axis_index=0, use_max=True, tie_axis_index=1, tie_use_max=True
+        )
+        chain_a = self._get_chain_between_indices(corners, west_idx, east_idx, forward=True)
+        chain_b = self._get_chain_between_indices(corners, west_idx, east_idx, forward=False)
+        avg_y_a = float(np.mean(chain_a[:, 1]))
+        avg_y_b = float(np.mean(chain_b[:, 1]))
+        if avg_y_a >= avg_y_b:
+            return chain_a, chain_b
+        return chain_b, chain_a
+
+    def _get_east_west_chains(self, corners: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """Return (east_chain, west_chain) between south/north extremes."""
+        south_idx = self._get_extreme_vertex_index(
+            corners, axis_index=1, use_max=False, tie_axis_index=0, tie_use_max=False
+        )
+        north_idx = self._get_extreme_vertex_index(
+            corners, axis_index=1, use_max=True, tie_axis_index=0, tie_use_max=True
+        )
+        chain_a = self._get_chain_between_indices(corners, south_idx, north_idx, forward=True)
+        chain_b = self._get_chain_between_indices(corners, south_idx, north_idx, forward=False)
+        avg_x_a = float(np.mean(chain_a[:, 0]))
+        avg_x_b = float(np.mean(chain_b[:, 0]))
+        if avg_x_a >= avg_x_b:
+            return chain_a, chain_b
+        return chain_b, chain_a
+
+    def _build_extruded_band(
+        self,
+        polyline: np.ndarray,
+        offset_vec: np.ndarray,
+    ) -> np.ndarray:
+        """Create a band polygon between a polyline and its shifted copy."""
+        shifted = polyline + offset_vec
+        return np.vstack([polyline, shifted[::-1]]).astype(np.float32)
+
+    def _cross_2d(self, a: np.ndarray, b: np.ndarray) -> float:
+        """2D cross product of vectors a and b."""
+        return float(a[0] * b[1] - a[1] * b[0])
+
+    def _point_to_segment_distance(
+        self,
+        p: np.ndarray,
+        a: np.ndarray,
+        b: np.ndarray,
+    ) -> float:
+        """Distance from point p to segment ab."""
+        ab = b - a
+        ab_len2 = float(np.dot(ab, ab))
+        if ab_len2 == 0.0:
+            return float(np.linalg.norm(p - a))
+        t = float(np.dot(p - a, ab) / ab_len2)
+        t = max(0.0, min(1.0, t))
+        projection = a + t * ab
+        return float(np.linalg.norm(p - projection))
+
+    def _segments_intersect(
+        self,
+        p1: np.ndarray,
+        p2: np.ndarray,
+        q1: np.ndarray,
+        q2: np.ndarray,
+        epsilon: float = 1e-9,
+    ) -> bool:
+        """Check if two line segments intersect."""
+        def orientation(a: np.ndarray, b: np.ndarray, c: np.ndarray) -> float:
+            return self._cross_2d(b - a, c - a)
+
+        def on_segment(a: np.ndarray, b: np.ndarray, c: np.ndarray) -> bool:
+            return (
+                min(a[0], b[0]) - epsilon <= c[0] <= max(a[0], b[0]) + epsilon
+                and min(a[1], b[1]) - epsilon <= c[1] <= max(a[1], b[1]) + epsilon
+            )
+
+        o1 = orientation(p1, p2, q1)
+        o2 = orientation(p1, p2, q2)
+        o3 = orientation(q1, q2, p1)
+        o4 = orientation(q1, q2, p2)
+
+        if abs(o1) <= epsilon and on_segment(p1, p2, q1):
+            return True
+        if abs(o2) <= epsilon and on_segment(p1, p2, q2):
+            return True
+        if abs(o3) <= epsilon and on_segment(q1, q2, p1):
+            return True
+        if abs(o4) <= epsilon and on_segment(q1, q2, p2):
+            return True
+
+        return (o1 > 0.0) != (o2 > 0.0) and (o3 > 0.0) != (o4 > 0.0)
+
+    def _segment_distance(
+        self,
+        a1: np.ndarray,
+        a2: np.ndarray,
+        b1: np.ndarray,
+        b2: np.ndarray,
+    ) -> float:
+        """Compute minimum distance between two segments."""
+        if self._segments_intersect(a1, a2, b1, b2):
+            return 0.0
+        d1 = self._point_to_segment_distance(a1, b1, b2)
+        d2 = self._point_to_segment_distance(a2, b1, b2)
+        d3 = self._point_to_segment_distance(b1, a1, a2)
+        d4 = self._point_to_segment_distance(b2, a1, a2)
+        return min(d1, d2, d3, d4)
+
+    def _min_distance_between_polygons(
+        self,
+        poly_a: np.ndarray,
+        poly_b: np.ndarray,
+    ) -> float:
+        """Compute minimum distance between polygon edges."""
+        if self._polygons_overlap(poly_a, poly_b):
+            return 0.0
+        min_dist = float("inf")
+        for i in range(len(poly_a)):
+            a1 = poly_a[i]
+            a2 = poly_a[(i + 1) % len(poly_a)]
+            for j in range(len(poly_b)):
+                b1 = poly_b[j]
+                b2 = poly_b[(j + 1) % len(poly_b)]
+                dist = self._segment_distance(a1, a2, b1, b2)
+                if dist < min_dist:
+                    min_dist = dist
+        return min_dist
+    
+    def _polygons_overlap(self, poly_a: np.ndarray, poly_b: np.ndarray) -> bool:
+        """
+        Check overlap between two convex polygons using SAT.
+        
+        Args:
+            poly_a: (N, 2) array of polygon A vertices
+            poly_b: (M, 2) array of polygon B vertices
+        
+        Returns:
+            True if polygons overlap, False otherwise
+        """
+        axes = []
+        for poly in (poly_a, poly_b):
+            for i in range(len(poly)):
+                p1 = poly[i]
+                p2 = poly[(i + 1) % len(poly)]
+                edge = p2 - p1
+                axis = np.array([-edge[1], edge[0]], dtype=np.float32)
+                norm = np.linalg.norm(axis)
+                if norm > 0:
+                    axis = axis / norm
+                axes.append(axis)
+        
+        for axis in axes:
+            proj_a = poly_a @ axis
+            proj_b = poly_b @ axis
+            if proj_a.max() < proj_b.min() or proj_b.max() < proj_a.min():
+                return False
+        
+        return True
     
     def _check_placement_validity(
         self, 
         x: int, 
-        y: int
+        y: int,
+        rotation_deg: float,
     ) -> Tuple[bool, Optional[str]]:
         """
         Check if a building placement satisfies HARD CONSTRAINTS (excluding sunlight).
@@ -900,57 +1318,77 @@ class BuildingLayoutEnv(gym.Env):
         Args:
             x: Proposed building center X coordinate
             y: Proposed building center Y coordinate
+            rotation_deg: Proposed rotation angle (degrees)
         
         Returns:
             (is_valid, failure_reason) tuple
         """
-        # 1. Boundary check
-        if not (self.valid_x_min <= x <= self.valid_x_max and self.valid_y_min <= y <= self.valid_y_max):
+        # Compute rotated footprint corners and AABB for spacing checks
+        corners = self._get_rotated_corners(x, y, rotation_deg)
+        min_x, max_x, min_y, max_y = self._compute_aabb(corners)
+        
+        # 1. Boundary check (all corners must fit within site, allow half-cell tolerance)
+        epsilon = 0.5
+        if (
+            min_x < -epsilon
+            or max_x > self.site_width + epsilon
+            or min_y < -epsilon
+            or max_y > self.site_height + epsilon
+        ):
             return False, 'out_of_bounds'
         
-        # 2. Check against scene obstacles
+        # 2. Check against scene obstacles (SAT)
         for obstacle in self.scene.obstacles:
-            if obstacle.overlaps_building(x, y, BUILDING_WIDTH, BUILDING_DEPTH):
+            obstacle_corners = self._get_obstacle_corners(obstacle)
+            if self._polygons_overlap(corners, obstacle_corners):
                 return False, 'obstacle_collision'
         
         # 3 & 4. Check against existing buildings
-        for (ex, ey) in self.buildings:
-            dx = abs(x - ex)  # Center distance East-West
-            dy = abs(y - ey)  # Center distance North-South
-            
-            # Spacing = center distance - sum of half-widths
-            spacing_ew = dx - BUILDING_WIDTH  # Both buildings have width 35
-            spacing_ns = dy - BUILDING_DEPTH  # Both buildings have depth 16
-            
-            # Check overlap (both spacings negative means overlap)
-            if spacing_ew < 0 and spacing_ns < 0:
+        for (ex, ey, er) in self.buildings:
+            existing_corners = self._get_rotated_corners(ex, ey, er)
+            if self._polygons_overlap(corners, existing_corners):
                 return False, 'overlap'
-            
-            # Check minimum spacing constraints when buildings are aligned
-            # These constraints enforce staggered placement patterns
-            
-            if spacing_ew >= 0 and spacing_ns < 0:
-                # Buildings are side-by-side in E-W direction (N-S projections overlap)
-                # E-W spacing must be at least the building frontage (width = 35m)
-                if spacing_ew < MIN_SPACING_EW:
-                    return False, 'insufficient_ew_spacing'
-            
-            if spacing_ns >= 0 and spacing_ew < 0:
-                # Buildings are stacked in N-S direction (E-W projections overlap)
-                # N-S spacing must be at least height × spacing coefficient (64.8m)
-                if spacing_ns < MIN_SPACING_NS:
-                    return False, 'insufficient_ns_spacing'
-            
-            if spacing_ew >= 0 and spacing_ns >= 0:
-                # Buildings are diagonal (no axis overlap)
-                # Euclidean distance between nearest corners must be >= MIN_SPACING_CORNER (13m)
-                corner_distance = math.sqrt(spacing_ew**2 + spacing_ns**2)
-                if corner_distance < MIN_SPACING_CORNER:
-                    return False, 'insufficient_corner_spacing'
+
+            # N-S spacing: extrude full north/south chains by MIN_SPACING_NS
+            north_chain, south_chain = self._get_north_south_chains(existing_corners)
+            north_band = self._build_extruded_band(
+                north_chain,
+                np.array([0.0, MIN_SPACING_NS], dtype=np.float32),
+            )
+            if self._polygons_overlap(corners, north_band):
+                return False, 'insufficient_ns_spacing'
+
+            south_band = self._build_extruded_band(
+                south_chain,
+                np.array([0.0, -MIN_SPACING_NS], dtype=np.float32),
+            )
+            if self._polygons_overlap(corners, south_band):
+                return False, 'insufficient_ns_spacing'
+
+            # E-W spacing: extrude full east/west chains by MIN_SPACING_EW
+            east_chain, west_chain = self._get_east_west_chains(existing_corners)
+            east_band = self._build_extruded_band(
+                east_chain,
+                np.array([MIN_SPACING_EW, 0.0], dtype=np.float32),
+            )
+            if self._polygons_overlap(corners, east_band):
+                return False, 'insufficient_ew_spacing'
+
+            west_band = self._build_extruded_band(
+                west_chain,
+                np.array([-MIN_SPACING_EW, 0.0], dtype=np.float32),
+            )
+            if self._polygons_overlap(corners, west_band):
+                return False, 'insufficient_ew_spacing'
+
+            # Nearest-distance constraint using rounded-rectangle buffer
+            min_distance = self._min_distance_between_polygons(corners, existing_corners)
+            if min_distance < MIN_SPACING_CORNER:
+                return False, 'insufficient_corner_spacing'
         
         return True, None
     
-    def _check_sunlight_requirement(self, x: int, y: int) -> bool:
+    def _check_sunlight_requirement(self, x: int, y: int, rotation_deg: float) -> bool:
         """
         Check if placing a building at (x, y) satisfies sunlight requirement.
         
@@ -960,6 +1398,7 @@ class BuildingLayoutEnv(gym.Env):
         Args:
             x: Proposed building center X coordinate
             y: Proposed building center Y coordinate
+            rotation_deg: Proposed rotation angle (degrees)
         
         Returns:
             True if sunlight requirement is satisfied for ALL buildings
@@ -969,14 +1408,14 @@ class BuildingLayoutEnv(gym.Env):
             # Buildings cast shadows to the NORTH
             # Check if new building would be in shadow of existing buildings
             # And if new building would shadow existing buildings
-            return self._mock_sunlight_check(x, y)
+            return self._mock_sunlight_check(x, y, rotation_deg)
         
         # Safety check: if simulator is None, fall back to mock check
         if self.simulator is None:
-            return self._mock_sunlight_check(x, y)
+            return self._mock_sunlight_check(x, y, rotation_deg)
         
         # Create temporary building list with new building
-        temp_buildings = self.buildings + [(x, y)]
+        temp_buildings = self.buildings + [(x, y, rotation_deg)]
         
         # Check ALL buildings (not just the new one) for sunlight compliance
         # This catches cases where the new building's shadow affects existing ones
@@ -991,7 +1430,7 @@ class BuildingLayoutEnv(gym.Env):
         
         return True
     
-    def _mock_sunlight_check(self, x: int, y: int) -> bool:
+    def _mock_sunlight_check(self, x: int, y: int, rotation_deg: float) -> bool:
         """
         Simplified sunlight check for mock mode.
         
@@ -1001,6 +1440,7 @@ class BuildingLayoutEnv(gym.Env):
         Args:
             x: Proposed building center X coordinate
             y: Proposed building center Y coordinate
+            rotation_deg: Proposed rotation angle (degrees)
         
         Returns:
             True if placement is likely sunlight-valid
@@ -1012,7 +1452,7 @@ class BuildingLayoutEnv(gym.Env):
         
         # Check 1: Would any existing building's shadow fall on this new building?
         new_south_y = y - BUILDING_DEPTH / 2
-        for (ex, ey) in self.buildings:
+        for (ex, ey, _rot) in self.buildings:
             # Building at (ex, ey) casts shadow to the NORTH
             # Shadow zone: from ey + BUILDING_DEPTH/2 to ey + BUILDING_DEPTH/2 + shadow_length
             existing_north_y = ey + BUILDING_DEPTH / 2
@@ -1028,7 +1468,7 @@ class BuildingLayoutEnv(gym.Env):
         new_north_y = y + BUILDING_DEPTH / 2
         shadow_end_y = new_north_y + shadow_length
         
-        for (ex, ey) in self.buildings:
+        for (ex, ey, _rot) in self.buildings:
             existing_south_y = ey - BUILDING_DEPTH / 2
             
             # Check if existing building's southern edge would be in new building's shadow
@@ -1039,34 +1479,71 @@ class BuildingLayoutEnv(gym.Env):
         
         return True
     
-    def _place_building(self, x: int, y: int) -> None:
+    def _apply_building_to_grids(
+        self,
+        x: int,
+        y: int,
+        rotation_deg: float,
+        occupied: bool,
+    ) -> None:
+        """
+        Apply a building footprint to occupancy and height grids.
+        
+        Args:
+            x: Building center X coordinate
+            y: Building center Y coordinate
+            rotation_deg: Rotation angle in degrees
+            occupied: True to set occupancy, False to clear
+        """
+        corners = self._get_rotated_corners(x, y, rotation_deg)
+        min_x, max_x, min_y, max_y = self._compute_aabb(corners)
+        
+        x_min = max(0, int(math.floor(min_x)))
+        x_max = min(self.site_width - 1, int(math.ceil(max_x)))
+        y_min = max(0, int(math.floor(min_y)))
+        y_max = min(self.site_height - 1, int(math.ceil(max_y)))
+        
+        xs = np.arange(x_min, x_max + 1)
+        ys = np.arange(y_min, y_max + 1)
+        xv, yv = np.meshgrid(xs, ys)
+        
+        dx = xv - x
+        dy = yv - y
+        
+        if rotation_deg != 0.0:
+            rad = math.radians(rotation_deg)
+            cos_r = math.cos(rad)
+            sin_r = math.sin(rad)
+            local_x = dx * cos_r + dy * sin_r
+            local_y = -dx * sin_r + dy * cos_r
+        else:
+            local_x = dx
+            local_y = dy
+        
+        half_w = BUILDING_WIDTH / 2.0
+        half_d = BUILDING_DEPTH / 2.0
+        inside = (np.abs(local_x) <= half_w) & (np.abs(local_y) <= half_d)
+        
+        value = 1.0 if occupied else 0.0
+        height_value = BUILDING_HEIGHT / 100.0 if occupied else 0.0
+        
+        self.occupancy_grid[y_min:y_max + 1, x_min:x_max + 1][inside] = value
+        self.height_grid[y_min:y_max + 1, x_min:x_max + 1][inside] = height_value
+    
+    def _place_building(self, x: int, y: int, rotation_deg: float) -> None:
         """
         Place a building at the given coordinates and update state.
         
         Args:
             x: Building center X coordinate
             y: Building center Y coordinate
+            rotation_deg: Rotation angle in degrees
         """
         # Add to building list
-        self.buildings.append((x, y))
+        self.buildings.append((x, y, rotation_deg))
         
-        # Update occupancy grid
-        # Use floor division for min, ceiling division for max to handle odd dimensions
-        half_w_floor = BUILDING_WIDTH // 2      # 17 for width 35
-        half_w_ceil = (BUILDING_WIDTH + 1) // 2  # 18 for width 35
-        half_d_floor = BUILDING_DEPTH // 2      # 8 for depth 16
-        half_d_ceil = (BUILDING_DEPTH + 1) // 2  # 8 for depth 16
-        
-        x_min = max(0, x - half_w_floor)
-        x_max = min(self.site_width, x + half_w_ceil)
-        y_min = max(0, y - half_d_floor)
-        y_max = min(self.site_height, y + half_d_ceil)
-        
-        # Note: Grid indices are [y, x] in numpy convention
-        self.occupancy_grid[y_min:y_max, x_min:x_max] = 1.0
-        
-        # Update height grid (normalized)
-        self.height_grid[y_min:y_max, x_min:x_max] = BUILDING_HEIGHT / 100.0  # Normalize by 100m
+        # Update occupancy and height grids
+        self._apply_building_to_grids(x, y, rotation_deg, occupied=True)
         
         # Update sunlight grid
         self._update_sunlight_grid()
@@ -1094,6 +1571,10 @@ class BuildingLayoutEnv(gym.Env):
         Returns:
             2D array (site_height, site_width) with 1.0 for valid positions, 0.0 for invalid
         """
+        if self.rotation_enabled:
+            geometric_mask = self._compute_geometric_mask_1d()
+            return self._build_valid_mask_from_geometric_mask(geometric_mask)
+        
         mask = np.zeros((self.site_height, self.site_width), dtype=np.float32)
         
         # Start with all positions in valid range as valid
@@ -1133,7 +1614,7 @@ class BuildingLayoutEnv(gym.Env):
                 mask[y_excl_south:y_excl_north+1, x_overlap_min:x_overlap_max+1] = 0.0
         
         # Vectorized exclusion for each existing building
-        for (ex, ey) in self.buildings:
+        for (ex, ey, _rot) in self.buildings:
             # Create exclusion zones based on spacing constraints
             # Zone 1: Overlap zone (center distance < building dimensions)
             x_overlap_min = max(self.valid_x_min, ex - BUILDING_WIDTH + 1)
@@ -1217,6 +1698,33 @@ class BuildingLayoutEnv(gym.Env):
         
         return mask
     
+    def _build_valid_mask_from_geometric_mask(self, geometric_mask: np.ndarray) -> np.ndarray:
+        """
+        Build a 2D valid mask from a 1D geometric action mask.
+        
+        Args:
+            geometric_mask: 1D mask of length total_actions
+        
+        Returns:
+            2D valid mask (site_height, site_width) with any-rotation validity
+        """
+        mask = np.zeros((self.site_height, self.site_width), dtype=np.float32)
+        if geometric_mask.size == 0:
+            return mask
+        
+        if self.num_rotations <= 1:
+            valid_region = geometric_mask.reshape(self.num_valid_y, self.num_valid_x)
+        else:
+            reshaped = geometric_mask.reshape(self.num_rotations, self.num_valid_y, self.num_valid_x)
+            valid_region = np.any(reshaped, axis=0)
+        
+        mask[
+            self.valid_y_min:self.valid_y_max + 1,
+            self.valid_x_min:self.valid_x_max + 1
+        ] = valid_region.astype(np.float32)
+        
+        return mask
+    
     def _get_observation(self) -> np.ndarray:
         """
         Construct the observation array.
@@ -1281,44 +1789,47 @@ class BuildingLayoutEnv(gym.Env):
         grid = self._build_sunlight_grid(sim_result)
         
         # Pre-compute constants in index space (1m = 1 index)
-        half_depth = BUILDING_DEPTH // 2  # = 7 (consistent with _place_building)
-        half_width = BUILDING_WIDTH // 2  # = 17
+        half_depth = BUILDING_DEPTH // 2
+        half_width = BUILDING_WIDTH // 2
         
-        # Facade x-offsets: -17 to +17 inclusive (35 points for 35m width at 1m spacing)
-        # This matches the building footprint: x_min = x - 15, x_max = x + 15 (exclusive)
-        facade_offsets = np.arange(-half_width, half_width)
+        # Facade offsets along local X axis
+        facade_offsets = np.arange(-half_width, half_width, dtype=np.float32)
+        local_y = -(half_depth + 1.0)
         
         # All center coordinates (same as indices since 1m grid)
-        cx_coords = np.arange(self.valid_x_min, self.valid_x_max + 1)  # Shape: (num_valid_x,)
-        cy_coords = np.arange(self.valid_y_min, self.valid_y_max + 1)  # Shape: (num_valid_y,)
+        cx_coords = np.arange(self.valid_x_min, self.valid_x_max + 1)
+        cy_coords = np.arange(self.valid_y_min, self.valid_y_max + 1)
+        cx_grid, cy_grid = np.meshgrid(cx_coords, cy_coords)  # (num_valid_y, num_valid_x)
         
-        # Meshgrid
-        cx_grid, cy_grid = np.meshgrid(cx_coords, cy_coords)  # Both shape: (num_valid_y, num_valid_x)
+        rotation_masks = []
+        for rotation_deg in self.rotation_angles:
+            if rotation_deg != 0.0:
+                rad = math.radians(rotation_deg)
+                cos_r = math.cos(rad)
+                sin_r = math.sin(rad)
+            else:
+                cos_r = 1.0
+                sin_r = 0.0
+            
+            # Rotate local facade offsets into world coordinates
+            offset_x = facade_offsets * cos_r - local_y * sin_r
+            offset_y = facade_offsets * sin_r + local_y * cos_r
+            
+            facade_x = np.rint(cx_grid[:, :, np.newaxis] + offset_x).astype(int)
+            facade_y = np.rint(cy_grid[:, :, np.newaxis] + offset_y).astype(int)
+            
+            facade_x = np.clip(facade_x, 0, self.site_width - 1)
+            facade_y = np.clip(facade_y, 0, self.site_height - 1)
+            
+            facade_sunlight = grid[facade_y, facade_x]
+            feasible_2d = np.min(facade_sunlight, axis=2) >= self.min_daylight
+            rotation_masks.append(feasible_2d.flatten().astype(bool))
         
-        # South facade y-index: sample ONE ROW SOUTH of building footprint
-        # Building footprint Y range: [cy - half_depth, cy + (BUILDING_DEPTH+1)//2)
-        # To check sunlight on the south facade, we sample outside the building
-        # BUG FIX: Previously used (cy - half_depth) which is INSIDE the building footprint
-        # This caused the mask to check wrong row and miss shadow effects
-        south_y = cy_grid - half_depth - 1  # Shape: (num_valid_y, num_valid_x)
+        if not rotation_masks:
+            return np.zeros(self.total_actions, dtype=bool)
         
-        # All facade x-indices: shape (num_valid_y, num_valid_x, n_facade_points)
-        facade_x = cx_grid[:, :, np.newaxis] + facade_offsets  # Shape: (num_valid_y, num_valid_x, 30)
-        south_y_exp = np.broadcast_to(south_y[:, :, np.newaxis], facade_x.shape)
-        
-        # Clip to valid grid bounds
-        facade_x = np.clip(facade_x, 0, self.site_width - 1)
-        south_y_exp = np.clip(south_y_exp, 0, self.site_height - 1)
-        
-        # Extract sunlight at all facade points: shape (num_valid_y, num_valid_x, 30)
-        # 30 points matches building footprint width (30 cells from x-15 to x+14)
-        facade_sunlight = grid[south_y_exp, facade_x]
-        
-        # Min along facade >= threshold: shape (num_valid_y, num_valid_x)
-        feasible_2d = np.min(facade_sunlight, axis=2) >= self.min_daylight
-        
-        # Flatten to 1D in action order: action = (y - valid_y_min) * num_valid_x + (x - valid_x_min)
-        return feasible_2d.flatten().astype(bool)
+        feasible = np.stack(rotation_masks, axis=0)
+        return feasible.flatten().astype(bool)
     
     def _compute_geometric_mask_1d(self) -> np.ndarray:
         """
@@ -1333,6 +1844,19 @@ class BuildingLayoutEnv(gym.Env):
         Returns:
             1D boolean array of length total_actions (True = valid action)
         """
+        if self.rotation_enabled:
+            mask = np.zeros(self.total_actions, dtype=bool)
+            for rotation_idx, rotation_deg in enumerate(self.rotation_angles):
+                base_idx = rotation_idx * self.num_positions
+                for y in range(self.valid_y_min, self.valid_y_max + 1):
+                    row_base = (y - self.valid_y_min) * self.num_valid_x
+                    for x in range(self.valid_x_min, self.valid_x_max + 1):
+                        is_valid, _ = self._check_placement_validity(x, y, rotation_deg)
+                        if is_valid:
+                            position_idx = row_base + (x - self.valid_x_min)
+                            mask[base_idx + position_idx] = True
+            return mask
+        
         # Use the 2D valid mask and extract the valid region
         valid_mask_2d = self._compute_valid_mask()
         
@@ -1340,8 +1864,14 @@ class BuildingLayoutEnv(gym.Env):
         valid_region = valid_mask_2d[self.valid_y_min:self.valid_y_max+1, self.valid_x_min:self.valid_x_max+1]
         
         # Flatten in row-major order (y varies slowest, x varies fastest)
-        # This matches action encoding: action = (y - valid_y_min) * num_valid_x + (x - valid_x_min)
-        return valid_region.flatten().astype(bool)
+        # This matches position encoding: position_idx = (y - valid_y_min) * num_valid_x + (x - valid_x_min)
+        position_mask = valid_region.flatten().astype(bool)
+        
+        # Expand to full action space length, only enabling the default rotation slice
+        mask = np.zeros(self.total_actions, dtype=bool)
+        start_idx = self.default_rotation_index * self.num_positions
+        mask[start_idx:start_idx + self.num_positions] = position_mask
+        return mask
     
     def get_action_mask(self) -> np.ndarray:
         """
@@ -1389,7 +1919,7 @@ class BuildingLayoutEnv(gym.Env):
             return None
         
         import matplotlib.pyplot as plt
-        from matplotlib.patches import Rectangle
+        from matplotlib.patches import Rectangle, Polygon
         
         fig, axes = plt.subplots(1, 3, figsize=(15, 5))
         
@@ -1408,13 +1938,16 @@ class BuildingLayoutEnv(gym.Env):
             ax1.plot(obstacle.x, obstacle.y, 'gs', markersize=4)
         
         # Draw buildings (red)
-        for (bx, by) in self.buildings:
-            rect = Rectangle(
-                (bx - BUILDING_WIDTH/2, by - BUILDING_DEPTH/2),
-                BUILDING_WIDTH, BUILDING_DEPTH,
-                linewidth=2, edgecolor='red', facecolor='none'
+        for (bx, by, brot) in self.buildings:
+            corners = self._get_rotated_corners(bx, by, brot)
+            poly = Polygon(
+                corners,
+                closed=True,
+                linewidth=2,
+                edgecolor='red',
+                facecolor='none'
             )
-            ax1.add_patch(rect)
+            ax1.add_patch(poly)
             ax1.plot(bx, by, 'ro', markersize=5)
         ax1.set_title(f'Building Layout ({len(self.buildings)} buildings, {len(self.scene.obstacles)} obstacles)')
         ax1.set_xlabel('X (East-West)')
@@ -1496,10 +2029,10 @@ class BuildingLayoutEnv(gym.Env):
             return self._get_observation(), 0.0, True, False, {'deferred': True}
         
         # Decode action
-        x, y = self._action_to_coords(action)
+        x, y, rotation_deg = self._action_to_coords(action)
         
         # Check geometric validity (sunlight check will be done after batched simulation)
-        is_geom_valid, failure_reason = self._check_placement_validity(x, y)
+        is_geom_valid, failure_reason = self._check_placement_validity(x, y, rotation_deg)
         
         if not is_geom_valid:
             self.invalid_history.append(True)
@@ -1507,7 +2040,7 @@ class BuildingLayoutEnv(gym.Env):
             self._deferred_failure_reason = failure_reason
         else:
             # Place building (but don't run simulation yet)
-            self._place_building_no_simulation(x, y)
+            self._place_building_no_simulation(x, y, rotation_deg)
             self.invalid_history.append(False)
             self._deferred_placement_valid = True
             self._deferred_failure_reason = None
@@ -1515,30 +2048,20 @@ class BuildingLayoutEnv(gym.Env):
         # Return partial results - actual observation will be computed in finalize_step
         return self._get_observation(), 0.0, False, False, {'deferred': True}
     
-    def _place_building_no_simulation(self, x: int, y: int) -> None:
+    def _place_building_no_simulation(self, x: int, y: int, rotation_deg: float) -> None:
         """
         Place a building without updating sunlight (for deferred simulation).
         
         Args:
             x: Building center X coordinate
             y: Building center Y coordinate
+            rotation_deg: Rotation angle in degrees
         """
         # Add to building list
-        self.buildings.append((x, y))
+        self.buildings.append((x, y, rotation_deg))
         
-        # Update occupancy grid
-        half_w_floor = BUILDING_WIDTH // 2
-        half_w_ceil = (BUILDING_WIDTH + 1) // 2
-        half_d_floor = BUILDING_DEPTH // 2
-        half_d_ceil = (BUILDING_DEPTH + 1) // 2
-        
-        x_min = max(0, x - half_w_floor)
-        x_max = min(self.site_width, x + half_w_ceil)
-        y_min = max(0, y - half_d_floor)
-        y_max = min(self.site_height, y + half_d_ceil)
-        
-        self.occupancy_grid[y_min:y_max, x_min:x_max] = 1.0
-        self.height_grid[y_min:y_max, x_min:x_max] = BUILDING_HEIGHT / 100.0
+        # Update occupancy and height grids
+        self._apply_building_to_grids(x, y, rotation_deg, occupied=True)
     
     def apply_batched_simulation_result(self, sunlight_grid: np.ndarray) -> None:
         """
@@ -1607,7 +2130,7 @@ class BuildingLayoutEnv(gym.Env):
             return self._get_observation(), terminal_reward, True, False, info
         
         # Decode the deferred action
-        x, y = self._action_to_coords(self._deferred_action)
+        x, y, rotation_deg = self._action_to_coords(self._deferred_action)
         
         # If geometric placement was invalid, handle it
         if not self._deferred_placement_valid:
@@ -1618,37 +2141,26 @@ class BuildingLayoutEnv(gym.Env):
             }
         else:
             # Check sunlight validity now that simulation is available
-            sunlight_valid = self._check_sunlight_requirement_from_grid(x, y)
+            sunlight_valid = self._check_sunlight_requirement_from_grid(x, y, rotation_deg)
             
             if sunlight_valid:
                 info = {
                     'placement_valid': True,
                     'building_center': (x, y),
+                    'rotation_deg': rotation_deg,
                     'num_buildings': len(self.buildings),
                 }
             else:
                 # Sunlight failed - remove the building we placed
-                if self.buildings and self.buildings[-1] == (x, y):
+                if self.buildings and self.buildings[-1] == (x, y, rotation_deg):
                     self.buildings.pop()
-                    # Revert occupancy grid
-                    half_w_floor = BUILDING_WIDTH // 2
-                    half_w_ceil = (BUILDING_WIDTH + 1) // 2
-                    half_d_floor = BUILDING_DEPTH // 2
-                    half_d_ceil = (BUILDING_DEPTH + 1) // 2
-                    
-                    x_min = max(0, x - half_w_floor)
-                    x_max = min(self.site_width, x + half_w_ceil)
-                    y_min = max(0, y - half_d_floor)
-                    y_max = min(self.site_height, y + half_d_ceil)
-                    
-                    self.occupancy_grid[y_min:y_max, x_min:x_max] = 0.0
-                    self.height_grid[y_min:y_max, x_min:x_max] = 0.0
+                    self._apply_building_to_grids(x, y, rotation_deg, occupied=False)
                 
                 self.invalid_history[-1] = True  # Mark as invalid
                 self._deferred_placement_valid = False
                 
                 # Mark position as sunlight-infeasible
-                action_idx = self._coords_to_action(x, y)
+                action_idx = self._coords_to_action(x, y, rotation_deg)
                 self.sunlight_feasibility_mask[action_idx] = False
                 
                 info = {
@@ -1658,9 +2170,13 @@ class BuildingLayoutEnv(gym.Env):
                 }
         
         # Update masks
-        self.valid_mask = self._compute_valid_mask()
         geometric_mask = self._compute_geometric_mask_1d()
-        self.action_mask_1d = geometric_mask & self.sunlight_feasibility_mask
+        self.valid_mask = self._build_valid_mask_from_geometric_mask(geometric_mask)
+        self.action_mask_1d = (
+            geometric_mask
+            & self.sunlight_feasibility_mask
+            & self.rotation_allowed_mask
+        )
         
         # Compute remain ratio
         current_valid_count = int(np.sum(self.action_mask_1d))
@@ -1696,7 +2212,48 @@ class BuildingLayoutEnv(gym.Env):
         
         return self._get_observation(), reward, terminated, False, info
     
-    def _check_sunlight_requirement_from_grid(self, x: int, y: int) -> bool:
+    def _get_south_facade_samples(
+        self,
+        x: int,
+        y: int,
+        rotation_deg: float,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        Get sampling indices along the south facade of a rotated building.
+        
+        Args:
+            x: Building center X coordinate
+            y: Building center Y coordinate
+            rotation_deg: Rotation angle in degrees
+        
+        Returns:
+            Tuple of (sample_x, sample_y) integer arrays
+        """
+        half_depth = BUILDING_DEPTH // 2
+        half_width = BUILDING_WIDTH // 2
+        facade_offsets = np.arange(-half_width, half_width, dtype=np.float32)
+        local_y = -(half_depth + 1.0)
+        
+        if rotation_deg != 0.0:
+            rad = math.radians(rotation_deg)
+            cos_r = math.cos(rad)
+            sin_r = math.sin(rad)
+        else:
+            cos_r = 1.0
+            sin_r = 0.0
+        
+        offset_x = facade_offsets * cos_r - local_y * sin_r
+        offset_y = facade_offsets * sin_r + local_y * cos_r
+        
+        sample_x = np.rint(x + offset_x).astype(int)
+        sample_y = np.rint(y + offset_y).astype(int)
+        
+        sample_x = np.clip(sample_x, 0, self.site_width - 1)
+        sample_y = np.clip(sample_y, 0, self.site_height - 1)
+        
+        return sample_x, sample_y
+    
+    def _check_sunlight_requirement_from_grid(self, x: int, y: int, rotation_deg: float) -> bool:
         """
         Check sunlight requirement using the stored sunlight grid.
         
@@ -1706,29 +2263,24 @@ class BuildingLayoutEnv(gym.Env):
         Args:
             x: Building center X coordinate
             y: Building center Y coordinate
+            rotation_deg: Rotation angle in degrees
         
         Returns:
             True if sunlight requirement is met
         """
         if self.use_mock_simulation:
-            return self._mock_sunlight_check(x, y)
+            return self._mock_sunlight_check(x, y, rotation_deg)
         
         if self.sunlight_sim_result is None:
             return True  # No simulation data, assume valid
         
+        grid = self._build_sunlight_grid(self.sunlight_sim_result)
+        
         # Check all buildings for sunlight compliance
-        for idx, (bx, by) in enumerate(self.buildings):
-            grid = self._build_sunlight_grid(self.sunlight_sim_result)
-            
-            # Sample one row south of building
-            half_depth = BUILDING_DEPTH // 2
-            half_width = BUILDING_WIDTH // 2
-            south_y = max(0, by - half_depth - 1)
-            
-            for dx in range(-half_width, half_width):
-                x_idx = max(0, min(self.site_width - 1, bx + dx))
-                if grid[south_y, x_idx] < self.min_daylight:
-                    return False
+        for (bx, by, brot) in self.buildings:
+            sample_x, sample_y = self._get_south_facade_samples(bx, by, brot)
+            if np.min(grid[sample_y, sample_x]) < self.min_daylight:
+                return False
         
         return True
 

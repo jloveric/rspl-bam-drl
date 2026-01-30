@@ -4,11 +4,11 @@ Visualization Utilities
 Functions for visualizing building layouts, sunlight maps, and training progress.
 """
 import os
-from typing import List, Tuple, Optional, Dict, Any
+from typing import List, Tuple, Optional, Dict, Any, Union
 
 import numpy as np
 import matplotlib.pyplot as plt
-from matplotlib.patches import Rectangle, FancyBboxPatch
+from matplotlib.patches import Rectangle, FancyBboxPatch, Polygon
 from matplotlib.collections import PatchCollection
 import matplotlib.colors as mcolors
 from matplotlib.colors import LinearSegmentedColormap, Normalize
@@ -24,6 +24,76 @@ BUILDING_DEPTH = 16      # North-South dimension in meters
 DEFAULT_SITE_WIDTH = 200   # Site width in meters
 DEFAULT_SITE_HEIGHT = 200  # Site height in meters
 # =============================================================================
+
+
+def _parse_building(
+    building: Union[Tuple[int, int], Tuple[int, int, float]]
+) -> Tuple[int, int, float]:
+    """Parse building tuple into (x, y, rotation_deg)."""
+    if len(building) >= 3:
+        x, y, rotation = building[0], building[1], building[2]
+        return int(x), int(y), float(rotation)
+    x, y = building[0], building[1]
+    return int(x), int(y), 0.0
+
+
+def _get_rotated_corners(x: float, y: float, rotation_deg: float) -> np.ndarray:
+    """Get rotated building footprint corners."""
+    half_w = BUILDING_WIDTH / 2.0
+    half_d = BUILDING_DEPTH / 2.0
+    corners = np.array([
+        [-half_w, -half_d],
+        [half_w, -half_d],
+        [half_w, half_d],
+        [-half_w, half_d],
+    ], dtype=np.float32)
+    
+    if rotation_deg != 0.0:
+        rad = np.deg2rad(rotation_deg)
+        cos_r = np.cos(rad)
+        sin_r = np.sin(rad)
+        rot = np.array([[cos_r, -sin_r], [sin_r, cos_r]], dtype=np.float32)
+        corners = corners @ rot.T
+    
+    corners[:, 0] += float(x)
+    corners[:, 1] += float(y)
+    return corners
+
+
+def _draw_building_patch(
+    ax: plt.Axes,
+    x: float,
+    y: float,
+    rotation_deg: float,
+    edgecolor: str,
+    facecolor: str,
+    linewidth: float = 2.0,
+    alpha: float = 1.0,
+) -> None:
+    """Draw a building footprint as rectangle or polygon."""
+    if rotation_deg == 0.0:
+        rect = Rectangle(
+            (x - BUILDING_WIDTH / 2.0, y - BUILDING_DEPTH / 2.0),
+            BUILDING_WIDTH,
+            BUILDING_DEPTH,
+            linewidth=linewidth,
+            edgecolor=edgecolor,
+            facecolor=facecolor,
+            alpha=alpha,
+        )
+        ax.add_patch(rect)
+        return
+    
+    corners = _get_rotated_corners(x, y, rotation_deg)
+    poly = Polygon(
+        corners,
+        closed=True,
+        linewidth=linewidth,
+        edgecolor=edgecolor,
+        facecolor=facecolor,
+        alpha=alpha,
+    )
+    ax.add_patch(poly)
 
 # =============================================================================
 # SUNLIGHT COLORMAP DEFINITION
@@ -75,7 +145,7 @@ def get_sunlight_cmap_and_norm():
 
 
 def visualize_layout(
-    buildings: List[Tuple[int, int]],
+    buildings: List[Union[Tuple[int, int], Tuple[int, int, float]]],
     sunlight_map: Optional[np.ndarray] = None,
     valid_mask: Optional[np.ndarray] = None,
     save_path: Optional[str] = None,
@@ -89,7 +159,7 @@ def visualize_layout(
     Visualize a building layout on the site.
     
     Args:
-        buildings: List of (x, y) building center coordinates
+        buildings: List of (x, y) or (x, y, rotation_deg) tuples
         sunlight_map: Optional 2D array of sunlight values
         valid_mask: Optional 2D array of valid placement mask
         save_path: Path to save the figure
@@ -126,23 +196,22 @@ def visualize_layout(
     )
     ax.add_patch(site_rect)
     
-    # Plot buildings
-    colors = plt.cm.Blues(np.linspace(0.4, 0.9, len(buildings)))
+    normalized_buildings = [_parse_building(b) for b in buildings]
     
-    for idx, (cx, cy) in enumerate(buildings):
-        # Building footprint
-        x_min = cx - BUILDING_WIDTH / 2
-        y_min = cy - BUILDING_DEPTH / 2
-        
-        building_rect = FancyBboxPatch(
-            (x_min, y_min), BUILDING_WIDTH, BUILDING_DEPTH,
-            boxstyle="round,pad=0.02",
-            linewidth=2,
+    # Plot buildings
+    colors = plt.cm.Blues(np.linspace(0.4, 0.9, len(normalized_buildings)))
+    
+    for idx, (cx, cy, rotation) in enumerate(normalized_buildings):
+        _draw_building_patch(
+            ax,
+            cx,
+            cy,
+            rotation,
             edgecolor='darkblue',
             facecolor=colors[idx],
+            linewidth=2,
             alpha=0.8,
         )
-        ax.add_patch(building_rect)
         
         # Building center marker
         ax.plot(cx, cy, 'ko', markersize=5)
@@ -157,10 +226,11 @@ def visualize_layout(
         )
         
         # Mark southern edge (for sunlight check)
-        south_y = cy - BUILDING_DEPTH / 2
+        # Mark southern edge (for sunlight check) using rotated south edge
+        corners = _get_rotated_corners(cx, cy, rotation)
         ax.plot(
-            [x_min, x_min + BUILDING_WIDTH],
-            [south_y, south_y],
+            [corners[0, 0], corners[1, 0]],
+            [corners[0, 1], corners[1, 1]],
             'r-', linewidth=2, alpha=0.7,
         )
     
@@ -174,7 +244,7 @@ def visualize_layout(
     if title:
         ax.set_title(title, fontsize=14, fontweight='bold')
     else:
-        ax.set_title(f'Building Layout ({len(buildings)} buildings)', fontsize=14)
+        ax.set_title(f'Building Layout ({len(normalized_buildings)} buildings)', fontsize=14)
     
     # Add legend
     from matplotlib.lines import Line2D
@@ -203,7 +273,7 @@ def visualize_layout(
 
 def visualize_episode(
     placements_history: List[Dict[str, Any]],
-    final_buildings: List[Tuple[int, int]],
+    final_buildings: List[Union[Tuple[int, int], Tuple[int, int, float]]],
     save_path: Optional[str] = None,
     title: Optional[str] = None,
     show: bool = True,
@@ -215,7 +285,7 @@ def visualize_episode(
     
     Args:
         placements_history: List of placement records
-        final_buildings: Final list of building centers
+        final_buildings: Final list of building centers (optionally with rotation)
         save_path: Path to save the figure
         title: Plot title
         show: Whether to display the plot
@@ -246,17 +316,20 @@ def visualize_episode(
     )
     ax1.add_patch(valid_rect)
     
+    normalized_final = [_parse_building(b) for b in final_buildings]
+    
     # Buildings with order annotation
-    for idx, (cx, cy) in enumerate(final_buildings):
-        x_min = cx - BUILDING_WIDTH / 2
-        y_min = cy - BUILDING_DEPTH / 2
-        
-        building_rect = Rectangle(
-            (x_min, y_min), BUILDING_WIDTH, BUILDING_DEPTH,
-            linewidth=2, edgecolor='darkblue', facecolor='steelblue',
+    for idx, (cx, cy, rotation) in enumerate(normalized_final):
+        _draw_building_patch(
+            ax1,
+            cx,
+            cy,
+            rotation,
+            edgecolor='darkblue',
+            facecolor='steelblue',
+            linewidth=2,
             alpha=0.7,
         )
-        ax1.add_patch(building_rect)
         ax1.annotate(
             f'{idx + 1}',
             (cx, cy), ha='center', va='center',
@@ -268,7 +341,7 @@ def visualize_episode(
     ax1.set_aspect('equal')
     ax1.set_xlabel('X (East-West) [m]')
     ax1.set_ylabel('Y (North-South) [m]')
-    ax1.set_title(f'Final Layout ({len(final_buildings)} buildings)')
+    ax1.set_title(f'Final Layout ({len(normalized_final)} buildings)')
     ax1.grid(True, alpha=0.3)
     
     # Right plot: Placement success/failure timeline
@@ -374,19 +447,20 @@ def create_layout_animation(
         buildings = []
         for p in placements_history[:frame + 1]:
             if p['valid'] and 'center' in p:
-                buildings.append(p['center'])
+                buildings.append(_parse_building(p['center']))
         
-        for idx, (cx, cy) in enumerate(buildings):
-            x_min = cx - BUILDING_WIDTH / 2
-            y_min = cy - BUILDING_DEPTH / 2
-            
+        for idx, (cx, cy, rotation) in enumerate(buildings):
             alpha = 1.0 if idx == len(buildings) - 1 else 0.6
-            building_rect = Rectangle(
-                (x_min, y_min), BUILDING_WIDTH, BUILDING_DEPTH,
-                linewidth=2, edgecolor='darkblue', facecolor='steelblue',
+            _draw_building_patch(
+                ax,
+                cx,
+                cy,
+                rotation,
+                edgecolor='darkblue',
+                facecolor='steelblue',
+                linewidth=2,
                 alpha=alpha,
             )
-            ax.add_patch(building_rect)
         
         ax.set_xlim(-5, site_width + 5)
         ax.set_ylim(-5, site_height + 5)
@@ -408,7 +482,7 @@ def create_layout_animation(
 
 
 def visualize_placement_with_sunlight(
-    buildings: List[Tuple[int, int]],
+    buildings: List[Union[Tuple[int, int], Tuple[int, int, float]]],
     sunlight_grid: np.ndarray,
     episode_num: int,
     save_path: Optional[str] = None,
@@ -423,7 +497,7 @@ def visualize_placement_with_sunlight(
     Used for periodic evaluation during training to visualize final placements.
     
     Args:
-        buildings: List of (x, y) building center coordinates
+        buildings: List of (x, y) or (x, y, rotation_deg) tuples
         sunlight_grid: 2D array of sunlight duration values (in minutes or normalized)
         episode_num: Episode number for labeling
         save_path: Path to save the figure
@@ -450,24 +524,24 @@ def visualize_placement_with_sunlight(
     )
     ax1.add_patch(site_rect)
     
+    normalized_buildings = [_parse_building(b) for b in buildings]
+    
     # Plot buildings with gradient colors based on placement order
-    if len(buildings) > 0:
-        colors = plt.cm.Blues(np.linspace(0.4, 0.9, len(buildings)))
+    colors = None
+    if len(normalized_buildings) > 0:
+        colors = plt.cm.Blues(np.linspace(0.4, 0.9, len(normalized_buildings)))
         
-        for idx, (cx, cy) in enumerate(buildings):
-            x_min = cx - BUILDING_WIDTH / 2
-            y_min = cy - BUILDING_DEPTH / 2
-            
-            # Building footprint
-            building_rect = FancyBboxPatch(
-                (x_min, y_min), BUILDING_WIDTH, BUILDING_DEPTH,
-                boxstyle="round,pad=0.02",
-                linewidth=2,
+        for idx, (cx, cy, rotation) in enumerate(normalized_buildings):
+            _draw_building_patch(
+                ax1,
+                cx,
+                cy,
+                rotation,
                 edgecolor='darkblue',
                 facecolor=colors[idx],
+                linewidth=2,
                 alpha=0.85,
             )
-            ax1.add_patch(building_rect)
             
             # Building label
             ax1.annotate(
@@ -479,10 +553,10 @@ def visualize_placement_with_sunlight(
             )
             
             # Southern edge marker (for sunlight check reference)
-            south_y = cy - BUILDING_DEPTH / 2
+            corners = _get_rotated_corners(cx, cy, rotation)
             ax1.plot(
-                [x_min, x_min + BUILDING_WIDTH],
-                [south_y, south_y],
+                [corners[0, 0], corners[1, 0]],
+                [corners[0, 1], corners[1, 1]],
                 'r-', linewidth=2, alpha=0.6,
             )
     
@@ -491,7 +565,11 @@ def visualize_placement_with_sunlight(
     ax1.set_aspect('equal')
     ax1.set_xlabel('X (East-West) [m]', fontsize=11)
     ax1.set_ylabel('Y (North-South) [m]', fontsize=11)
-    ax1.set_title(f'Building Layout ({len(buildings)} buildings)', fontsize=13, fontweight='bold')
+    ax1.set_title(
+        f'Building Layout ({len(normalized_buildings)} buildings)',
+        fontsize=13,
+        fontweight='bold'
+    )
     ax1.grid(True, alpha=0.3)
     
     # ==========================================================================
@@ -522,27 +600,28 @@ def visualize_placement_with_sunlight(
     cbar.set_ticks(SUNLIGHT_BOUNDARIES_MINUTES)
     cbar.set_ticklabels(SUNLIGHT_HOUR_LABELS)
     
-    # Overlay building outlines on sunlight map
-    for idx, (cx, cy) in enumerate(buildings):
-        x_min = cx - BUILDING_WIDTH / 2
-        y_min = cy - BUILDING_DEPTH / 2
-        
-        building_outline = Rectangle(
-            (x_min, y_min), BUILDING_WIDTH, BUILDING_DEPTH,
-            linewidth=2, edgecolor='blue', facecolor='none',
-            linestyle='-',
-        )
-        ax2.add_patch(building_outline)
-        
-        # Building number
-        ax2.annotate(
-            f'{idx + 1}',
-            (cx, cy),
-            ha='center', va='center',
-            fontsize=10, fontweight='bold',
-            color='blue',
-            bbox=dict(boxstyle='circle,pad=0.2', facecolor='white', alpha=0.7),
-        )
+    # Overlay buildings on sunlight map (match layout panel styling)
+    if colors is not None:
+        for idx, (cx, cy, rotation) in enumerate(normalized_buildings):
+            _draw_building_patch(
+                ax2,
+                cx,
+                cy,
+                rotation,
+                edgecolor='darkblue',
+                facecolor=colors[idx],
+                linewidth=2,
+                alpha=1.0,
+            )
+            
+            # Building number
+            ax2.annotate(
+                f'{idx + 1}',
+                (cx, cy),
+                ha='center', va='center',
+                fontsize=11, fontweight='bold',
+                color='white',
+            )
     
     ax2.set_xlim(0, site_width)
     ax2.set_ylim(0, site_height)
@@ -559,8 +638,10 @@ def visualize_placement_with_sunlight(
     plt.tight_layout()
     
     # Add building coordinates below the figure (outside plot area)
-    if len(buildings) > 0:
-        coord_text = 'Coordinates: ' + '  '.join([f'B{i+1}:({x},{y})' for i, (x, y) in enumerate(buildings)])
+    if len(normalized_buildings) > 0:
+        coord_text = 'Coordinates: ' + '  '.join(
+            [f'B{i+1}:({x},{y},{rot})' for i, (x, y, rot) in enumerate(normalized_buildings)]
+        )
         plt.subplots_adjust(bottom=0.12)
         fig.text(
             0.5, 0.02, coord_text,
@@ -584,7 +665,7 @@ def visualize_placement_with_sunlight(
 
 
 def visualize_layout_with_quality(
-    buildings: List[Tuple[int, int]],
+    buildings: List[Union[Tuple[int, int], Tuple[int, int, float]]],
     quality_details: Dict[str, float],
     sunlight_map: Optional[np.ndarray] = None,
     obstacles: Optional[List[Any]] = None,
@@ -602,7 +683,7 @@ def visualize_layout_with_quality(
     Areas where buildings cannot be placed (sunlight < 120 minutes) are shown in black.
     
     Args:
-        buildings: List of (x, y) building center coordinates
+        buildings: List of (x, y) or (x, y, rotation_deg) tuples
         quality_details: Dictionary with quality scores (sunlight_score, distribution_score, combined_score)
         sunlight_map: Optional 2D array of sunlight duration values (normalized 0-1)
         obstacles: Optional list of Obstacle objects to render (from scene)
@@ -685,23 +766,23 @@ def visualize_layout_with_quality(
                 bbox=dict(boxstyle='round,pad=0.15', facecolor='#404040', alpha=0.8),
             )
     
+    normalized_buildings = [_parse_building(b) for b in buildings]
+    
     # Plot buildings
-    if len(buildings) > 0:
-        colors = plt.cm.Blues(np.linspace(0.5, 0.95, len(buildings)))
+    if len(normalized_buildings) > 0:
+        colors = plt.cm.Blues(np.linspace(0.5, 0.95, len(normalized_buildings)))
         
-        for idx, (cx, cy) in enumerate(buildings):
-            x_min = cx - BUILDING_WIDTH / 2
-            y_min = cy - BUILDING_DEPTH / 2
-            
-            building_rect = FancyBboxPatch(
-                (x_min, y_min), BUILDING_WIDTH, BUILDING_DEPTH,
-                boxstyle="round,pad=0.02",
-                linewidth=2,
+        for idx, (cx, cy, rotation) in enumerate(normalized_buildings):
+            _draw_building_patch(
+                ax_main,
+                cx,
+                cy,
+                rotation,
                 edgecolor='white',
                 facecolor=colors[idx],
+                linewidth=2,
                 alpha=0.9,
             )
-            ax_main.add_patch(building_rect)
             
             # Building label
             ax_main.annotate(
@@ -713,10 +794,10 @@ def visualize_layout_with_quality(
             )
             
             # Southern edge marker
-            south_y = cy - BUILDING_DEPTH / 2
+            corners = _get_rotated_corners(cx, cy, rotation)
             ax_main.plot(
-                [x_min, x_min + BUILDING_WIDTH],
-                [south_y, south_y],
+                [corners[0, 0], corners[1, 0]],
+                [corners[0, 1], corners[1, 1]],
                 color='#ff5252', linewidth=2, alpha=0.8,
             )
     
@@ -729,7 +810,12 @@ def visualize_layout_with_quality(
     if title:
         ax_main.set_title(title, fontsize=14, fontweight='bold', pad=10)
     else:
-        ax_main.set_title(f'Building Layout ({len(buildings)} buildings)', fontsize=14, fontweight='bold', pad=10)
+        ax_main.set_title(
+            f'Building Layout ({len(normalized_buildings)} buildings)',
+            fontsize=14,
+            fontweight='bold',
+            pad=10
+        )
     
     ax_main.grid(True, alpha=0.2, color='white')
     
@@ -791,14 +877,20 @@ def visualize_layout_with_quality(
     ax_info.text(0.05, coord_y, 'Coords', ha='left', va='top',
                  fontsize=12, fontweight='bold', transform=ax_info.transAxes)
     
-    if len(buildings) > 0:
+    if len(normalized_buildings) > 0:
         # Two-column format for better readability with many buildings
-        n_buildings = len(buildings)
+        n_buildings = len(normalized_buildings)
         half = (n_buildings + 1) // 2  # First column gets extra item if odd
         
         # Build two columns
-        col1_lines = [f'{i+1}:({x},{y})' for i, (x, y) in enumerate(buildings[:half])]
-        col2_lines = [f'{i+1+half}:({x},{y})' for i, (x, y) in enumerate(buildings[half:])]
+        col1_lines = [
+            f'{i+1}:({x},{y},{rot})'
+            for i, (x, y, rot) in enumerate(normalized_buildings[:half])
+        ]
+        col2_lines = [
+            f'{i+1+half}:({x},{y},{rot})'
+            for i, (x, y, rot) in enumerate(normalized_buildings[half:])
+        ]
         
         # Pad shorter column if needed
         max_len = max(len(col1_lines), len(col2_lines))

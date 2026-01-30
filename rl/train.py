@@ -25,7 +25,7 @@ import numpy as np
 from collections import deque
 from pathlib import Path
 from datetime import datetime
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Tuple
 
 # Configure PyTorch CUDA memory allocator to avoid fragmentation
 os.environ.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:True')
@@ -55,7 +55,21 @@ warnings.filterwarnings('ignore')
 class EnvFactory:
     """Picklable environment factory for SubprocVecEnv with multi-GPU support."""
     
-    def __init__(self, seed, use_mock=True, phase2=False, max_buildings=None, force_cpu=False, gpu_id=None, scene_path=None):
+    def __init__(
+        self,
+        seed,
+        use_mock=True,
+        phase2=False,
+        max_buildings=None,
+        force_cpu=False,
+        gpu_id=None,
+        scene_path=None,
+        rotation_enabled=False,
+        rotation_min_deg=-45.0,
+        rotation_max_deg=45.0,
+        rotation_step_deg=5.0,
+        rotation_default_deg=0.0,
+    ):
         self.seed = seed
         self.use_mock = use_mock
         self.phase2 = phase2
@@ -63,6 +77,11 @@ class EnvFactory:
         self.force_cpu = force_cpu
         self.gpu_id = gpu_id
         self.scene_path = scene_path
+        self.rotation_enabled = rotation_enabled
+        self.rotation_min_deg = rotation_min_deg
+        self.rotation_max_deg = rotation_max_deg
+        self.rotation_step_deg = rotation_step_deg
+        self.rotation_default_deg = rotation_default_deg
     
     def __call__(self):
         """Create the environment - called in the worker process."""
@@ -92,6 +111,11 @@ class EnvFactory:
                 remain_threshold=0.001,
                 force_cpu=self.force_cpu,
                 scene_path=self.scene_path,
+                rotation_enabled=self.rotation_enabled,
+                rotation_min_deg=self.rotation_min_deg,
+                rotation_max_deg=self.rotation_max_deg,
+                rotation_step_deg=self.rotation_step_deg,
+                rotation_default_deg=self.rotation_default_deg,
             )
         else:
             env = EpisodeMonitorEnv(
@@ -100,6 +124,11 @@ class EnvFactory:
                 remain_threshold=0.001,
                 force_cpu=self.force_cpu,
                 scene_path=self.scene_path,
+                rotation_enabled=self.rotation_enabled,
+                rotation_min_deg=self.rotation_min_deg,
+                rotation_max_deg=self.rotation_max_deg,
+                rotation_step_deg=self.rotation_step_deg,
+                rotation_default_deg=self.rotation_default_deg,
             )
         env = ActionMasker(env, mask_fn)
         env = Monitor(env)
@@ -107,9 +136,35 @@ class EnvFactory:
         return env
 
 
-def make_env(seed, use_mock=True, phase2=False, max_buildings=None, force_cpu=False, gpu_id=None, scene_path=None):
+def make_env(
+    seed,
+    use_mock=True,
+    phase2=False,
+    max_buildings=None,
+    force_cpu=False,
+    gpu_id=None,
+    scene_path=None,
+    rotation_enabled=False,
+    rotation_min_deg=-45.0,
+    rotation_max_deg=45.0,
+    rotation_step_deg=5.0,
+    rotation_default_deg=0.0,
+):
     """Create a wrapped environment factory."""
-    return EnvFactory(seed, use_mock, phase2, max_buildings, force_cpu, gpu_id, scene_path)
+    return EnvFactory(
+        seed,
+        use_mock,
+        phase2,
+        max_buildings,
+        force_cpu,
+        gpu_id,
+        scene_path,
+        rotation_enabled,
+        rotation_min_deg,
+        rotation_max_deg,
+        rotation_step_deg,
+        rotation_default_deg,
+    )
 
 
 class TerminationCallback(BaseCallback):
@@ -435,14 +490,34 @@ class TerminationCallback(BaseCallback):
         
         return False
     
+    def _normalize_building_positions(self, positions: List[tuple]) -> List[Tuple[int, int, float]]:
+        """
+        Normalize building positions to (x, y, rotation) tuples.
+        
+        Args:
+            positions: List of (x, y) or (x, y, rotation) tuples
+        
+        Returns:
+            List of (x, y, rotation) tuples
+        """
+        normalized: List[Tuple[int, int, float]] = []
+        for pos in positions:
+            if pos is None:
+                continue
+            if len(pos) >= 3:
+                x, y, rotation = pos[0], pos[1], pos[2]
+            else:
+                x, y = pos[0], pos[1]
+                rotation = 0.0
+            normalized.append((int(x), int(y), float(rotation)))
+        return normalized
+    
     def _store_successful_layout(self, num_buildings: int, positions: List[tuple]):
         """Store a successful layout for experience-guided exploration."""
         if num_buildings not in self.successful_layouts:
             self.successful_layouts[num_buildings] = []
         
-        # Explicit type conversion to native Python types for consistent storage
-        # This handles numpy int64/float64 types that may come from environments
-        positions_native = [(int(x), int(y)) for x, y in positions]
+        positions_native = self._normalize_building_positions(positions)
         
         # Avoid storing duplicates (check if layout already exists)
         layout_tuple = tuple(sorted(positions_native))
@@ -478,9 +553,11 @@ class TerminationCallback(BaseCallback):
                 print(f"  ⚠️ Cannot broadcast layout - no environment found")
                 return
             
+            positions_native = self._normalize_building_positions(positions)
+            
             # Convert positions to a picklable format (list of lists instead of tuples)
             # This ensures compatibility across process boundaries
-            positions_list = [[int(x), int(y)] for x, y in positions]
+            positions_list = [[int(x), int(y), float(rotation)] for x, y, rotation in positions_native]
             
             # Broadcast to all environments
             # Note: This goes through Monitor → ActionMasker → EpisodeMonitorEnv
@@ -513,10 +590,14 @@ class TerminationCallback(BaseCallback):
         
         # Save building positions to JSON FIRST (before render which might fail)
         json_path = os.path.join(self.layouts_dir, f"best_{num_buildings}b_ep{episode}.json")
+        positions_native = self._normalize_building_positions(buildings)
         layout_data = {
             'episode': episode,
             'num_buildings': len(buildings),
-            'buildings': [(int(x), int(y)) for x, y in buildings],
+            'buildings': [
+                {'x': int(x), 'y': int(y), 'rotation': float(rotation)}
+                for x, y, rotation in positions_native
+            ],
         }
         try:
             with open(json_path, 'w') as f:
@@ -550,7 +631,7 @@ class TerminationCallback(BaseCallback):
             half_w = self._cached_site_width // 2
             half_h = self._cached_site_height // 2
             quadrant_counts = [0, 0, 0, 0]
-            for (bx, by) in buildings:
+            for (bx, by, _rot) in self._normalize_building_positions(buildings):
                 qx = 1 if bx >= half_w else 0
                 qy = 1 if by >= half_h else 0
                 quadrant_counts[qx + 2 * qy] += 1
@@ -720,8 +801,7 @@ class TerminationCallback(BaseCallback):
             self.best_buildings = num_buildings
             # Store the actual layout that achieved the record
             if building_positions:
-                # Explicit type conversion to native Python types
-                self.best_layout = [(int(x), int(y)) for x, y in building_positions]
+                self.best_layout = self._normalize_building_positions(building_positions)
                 # Store in successful_layouts for experience-guided exploration
                 self._store_successful_layout(num_buildings, building_positions)
             else:
@@ -1062,7 +1142,10 @@ class Phase2TerminationCallback(BaseCallback):
             old_best = self.best_quality
             self.best_quality = quality
             # Explicit type conversion to native Python types
-            self.best_layout = [(int(x), int(y)) for x, y in layout]
+            self.best_layout = [
+                (int(pos[0]), int(pos[1]), float(pos[2]) if len(pos) >= 3 else 0.0)
+                for pos in layout
+            ]
             self.best_quality_details = dict(details)
             self.consecutive_no_improvement = 0
             self.episodes_since_last_best = 0
@@ -1125,7 +1208,10 @@ class Phase2TerminationCallback(BaseCallback):
         """Save the best layout to JSON."""
         layout_path = os.path.join(self.save_dir, "..", "best_layout.json")
         # Convert numpy int64 to Python int for JSON serialization
-        buildings_native = [(int(x), int(y)) for x, y in self.best_layout]
+        buildings_native = [
+            (int(x), int(y), float(rotation))
+            for x, y, rotation in self.best_layout
+        ]
         details_native = {k: float(v) if isinstance(v, (np.floating, float)) else int(v) if isinstance(v, (np.integer, int)) else v 
                           for k, v in self.best_quality_details.items()}
         layout_data = {
@@ -1235,7 +1321,10 @@ class Phase2TerminationCallback(BaseCallback):
     def _on_training_end(self):
         """Save summary when training ends."""
         # Convert numpy types to native Python types for JSON serialization
-        buildings_native = [(int(x), int(y)) for x, y in self.best_layout]
+        buildings_native = [
+            (int(x), int(y), float(rotation))
+            for x, y, rotation in self.best_layout
+        ]
         details_native = {k: float(v) if isinstance(v, (np.floating, float)) else int(v) if isinstance(v, (np.integer, int)) else v 
                           for k, v in self.best_quality_details.items()}
         summary = {
@@ -1303,7 +1392,11 @@ def save_episode_history(output_dir: str, callback, is_phase2: bool, model=None,
             
             if is_phase2:
                 # Convert numpy types to native Python types
-                buildings_native = [(int(x), int(y)) for x, y in callback.best_layout] if callback.best_layout else []
+                buildings_native = (
+                    [(int(x), int(y), float(rotation)) for x, y, rotation in callback.best_layout]
+                    if callback.best_layout
+                    else []
+                )
                 details_native = {k: float(v) if isinstance(v, (np.floating, float)) else int(v) if isinstance(v, (np.integer, int)) else v 
                                   for k, v in callback.best_quality_details.items()}
                 
@@ -1653,6 +1746,16 @@ def main():
                         help='Explicitly allow Phase 2 training from scratch without loading a model')
     parser.add_argument('--scene', type=str, default=None,
                         help='Path to scene YAML file (e.g., "scenes/center_fountain.yaml"). If not specified, uses empty scene.')
+    parser.add_argument('--rotation-enabled', action='store_true',
+                        help='Enable rotation action (default: disabled)')
+    parser.add_argument('--rotation-min-deg', type=float, default=-45.0,
+                        help='Minimum rotation angle in degrees')
+    parser.add_argument('--rotation-max-deg', type=float, default=45.0,
+                        help='Maximum rotation angle in degrees')
+    parser.add_argument('--rotation-step-deg', type=float, default=5.0,
+                        help='Rotation step size in degrees')
+    parser.add_argument('--rotation-default-deg', type=float, default=0.0,
+                        help='Default rotation angle when rotation is disabled')
     # Transfer learning parameters
     parser.add_argument('--initial-curriculum', type=int, default=None,
                         help='Override initial curriculum target for transfer learning (default: auto-detect via pre-evaluation)')
@@ -1661,6 +1764,14 @@ def main():
     parser.add_argument('--skip-pre-eval', action='store_true',
                         help='Skip pre-evaluation and start curriculum from 1 even when loading a model')
     args = parser.parse_args()
+
+    rotation_kwargs = {
+        'rotation_enabled': args.rotation_enabled,
+        'rotation_min_deg': args.rotation_min_deg,
+        'rotation_max_deg': args.rotation_max_deg,
+        'rotation_step_deg': args.rotation_step_deg,
+        'rotation_default_deg': args.rotation_default_deg,
+    }
     
     # Validate Phase 2 arguments
     if args.phase2 and args.max_buildings is None:
@@ -1801,6 +1912,11 @@ def main():
                 max_buildings=args.max_buildings,
                 base_seed=args.seed,
                 use_shadow_projection=args.shadow_projection,
+                rotation_enabled=args.rotation_enabled,
+                rotation_min_deg=args.rotation_min_deg,
+                rotation_max_deg=args.rotation_max_deg,
+                rotation_step_deg=args.rotation_step_deg,
+                rotation_default_deg=args.rotation_default_deg,
             )
             log_progress(f"MultiGPUBatchedVecEnv created: {n_gpus} GPUs × ~{envs_per_gpu} envs = {vec_env.num_envs} total")
             log_progress(f"Shadow projection: {'enabled (fast)' if args.shadow_projection else 'disabled (ray-tracing)'}")
@@ -1821,6 +1937,11 @@ def main():
                         force_cpu=False,
                         scene_path=args.scene,
                         deferred_simulation=True,
+                        rotation_enabled=args.rotation_enabled,
+                        rotation_min_deg=args.rotation_min_deg,
+                        rotation_max_deg=args.rotation_max_deg,
+                        rotation_step_deg=args.rotation_step_deg,
+                        rotation_default_deg=args.rotation_default_deg,
                     )
                 else:
                     env = EpisodeMonitorEnv(
@@ -1830,6 +1951,11 @@ def main():
                         force_cpu=False,
                         scene_path=args.scene,
                         deferred_simulation=True,
+                        rotation_enabled=args.rotation_enabled,
+                        rotation_min_deg=args.rotation_min_deg,
+                        rotation_max_deg=args.rotation_max_deg,
+                        rotation_step_deg=args.rotation_step_deg,
+                        rotation_default_deg=args.rotation_default_deg,
                     )
                 return env
             
@@ -1854,7 +1980,7 @@ def main():
             env_fns = [
                 make_env(args.seed + i, use_mock=False, phase2=is_phase2,
                          max_buildings=args.max_buildings, force_cpu=False, gpu_id=None,
-                         scene_path=args.scene)
+                         scene_path=args.scene, **rotation_kwargs)
                 for i in range(args.n_envs)
             ]
             vec_env = DummyVecEnv(env_fns)
@@ -1880,7 +2006,7 @@ def main():
                     env_fns.append(
                         make_env(args.seed + env_idx, use_mock=False, phase2=is_phase2,
                                  max_buildings=args.max_buildings, force_cpu=False, gpu_id=gpu_id,
-                                 scene_path=args.scene)
+                                 scene_path=args.scene, **rotation_kwargs)
                     )
                     env_idx += 1
             
@@ -1898,7 +2024,7 @@ def main():
                 env_fns = [
                     make_env(args.seed + i, use_mock=False, phase2=is_phase2,
                              max_buildings=args.max_buildings, force_cpu=False, gpu_id=None,
-                             scene_path=args.scene)
+                             scene_path=args.scene, **rotation_kwargs)
                     for i in range(args.n_envs)
                 ]
                 vec_env = DummyVecEnv(env_fns)
@@ -1910,7 +2036,7 @@ def main():
         env_fns = [
             make_env(args.seed + i, use_mock=False, phase2=is_phase2,
                      max_buildings=args.max_buildings, force_cpu=True,
-                     scene_path=args.scene)
+                     scene_path=args.scene, **rotation_kwargs)
             for i in range(args.n_envs)
         ]
         try:
@@ -1929,7 +2055,7 @@ def main():
         env_fns = [
             make_env(args.seed + i, use_mock=False, phase2=is_phase2,
                      max_buildings=args.max_buildings, force_cpu=False,
-                     scene_path=args.scene)
+                     scene_path=args.scene, **rotation_kwargs)
             for i in range(args.n_envs)
         ]
         log_progress("Creating DummyVecEnv...")
@@ -2086,6 +2212,12 @@ def main():
         'from_scratch': args.from_scratch,
         # Scene configuration
         'scene': args.scene,
+        # Rotation configuration
+        'rotation_enabled': args.rotation_enabled,
+        'rotation_min_deg': args.rotation_min_deg,
+        'rotation_max_deg': args.rotation_max_deg,
+        'rotation_step_deg': args.rotation_step_deg,
+        'rotation_default_deg': args.rotation_default_deg,
         # Transfer learning parameters
         'initial_curriculum': args.initial_curriculum,
         'pre_eval_episodes': args.pre_eval_episodes,

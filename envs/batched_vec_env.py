@@ -84,6 +84,7 @@ class BatchedSunlightVecEnv(VecEnv if HAS_SB3 else object):
         self.site_width = self._ref_env.site_width
         self.site_height = self._ref_env.site_height
         self.obstacles = self._ref_env.scene.obstacles
+        self.rotation_enabled = getattr(self._ref_env, 'rotation_enabled', False)
         
         # Verify all environments have same configuration
         for i, env in enumerate(envs):
@@ -95,6 +96,9 @@ class BatchedSunlightVecEnv(VecEnv if HAS_SB3 else object):
         # Initialize batched analyzer for shared simulation
         self.device = device
         self.use_shadow_projection = use_shadow_projection
+        if self.rotation_enabled and self.use_shadow_projection:
+            print("Rotation enabled - disabling shadow projection for correctness")
+            self.use_shadow_projection = False
         self.batched_analyzer = BatchedSunlightAnalyzer(
             n_envs=self.num_envs,
             grid_size=max(self.site_width, self.site_height),
@@ -411,6 +415,11 @@ class MultiGPUBatchedVecEnv(VecEnv if HAS_SB3 else object):
         max_buildings: Optional[int] = None,
         base_seed: int = 42,
         use_shadow_projection: bool = False,
+        rotation_enabled: bool = False,
+        rotation_min_deg: float = -45.0,
+        rotation_max_deg: float = 45.0,
+        rotation_step_deg: float = 5.0,
+        rotation_default_deg: float = 0.0,
     ):
         """
         Initialize multi-GPU batched environment.
@@ -424,6 +433,11 @@ class MultiGPUBatchedVecEnv(VecEnv if HAS_SB3 else object):
             base_seed: Random seed base
             use_shadow_projection: If True, use fast O(buildings × rays) shadow projection
                                    instead of O(grid_points × rays × triangles) ray-tracing.
+            rotation_enabled: If True, include rotation in the action space
+            rotation_min_deg: Minimum rotation angle in degrees
+            rotation_max_deg: Maximum rotation angle in degrees
+            rotation_step_deg: Rotation step size in degrees
+            rotation_default_deg: Default rotation angle when rotation is disabled
         """
         self.gpu_ids = gpu_ids
         self.envs_per_gpu = envs_per_gpu
@@ -434,6 +448,15 @@ class MultiGPUBatchedVecEnv(VecEnv if HAS_SB3 else object):
         self.max_buildings = max_buildings
         self._base_seed = base_seed
         self.use_shadow_projection = use_shadow_projection
+        self.rotation_enabled = rotation_enabled
+        self.rotation_min_deg = rotation_min_deg
+        self.rotation_max_deg = rotation_max_deg
+        self.rotation_step_deg = rotation_step_deg
+        self.rotation_default_deg = rotation_default_deg
+
+        if self.rotation_enabled and self.use_shadow_projection:
+            print("Rotation enabled - disabling shadow projection for correctness")
+            self.use_shadow_projection = False
         
         # Create reference environment to get spaces
         from rl.env_wrappers import EpisodeMonitorEnv, Phase2MonitorEnv
@@ -442,11 +465,21 @@ class MultiGPUBatchedVecEnv(VecEnv if HAS_SB3 else object):
                 scene_path=scene_path,
                 max_buildings=max_buildings,
                 deferred_simulation=True,
+                rotation_enabled=rotation_enabled,
+                rotation_min_deg=rotation_min_deg,
+                rotation_max_deg=rotation_max_deg,
+                rotation_step_deg=rotation_step_deg,
+                rotation_default_deg=rotation_default_deg,
             )
         else:
             ref_env = EpisodeMonitorEnv(
                 scene_path=scene_path,
                 deferred_simulation=True,
+                rotation_enabled=rotation_enabled,
+                rotation_min_deg=rotation_min_deg,
+                rotation_max_deg=rotation_max_deg,
+                rotation_step_deg=rotation_step_deg,
+                rotation_default_deg=rotation_default_deg,
             )
         ref_env.reset()
         
@@ -483,6 +516,11 @@ class MultiGPUBatchedVecEnv(VecEnv if HAS_SB3 else object):
                     max_buildings,
                     base_seed + env_offset,
                     use_shadow_projection,
+                    rotation_enabled,
+                    rotation_min_deg,
+                    rotation_max_deg,
+                    rotation_step_deg,
+                    rotation_default_deg,
                 ),
                 daemon=True,
             )
@@ -654,6 +692,11 @@ def _gpu_worker(
     max_buildings: Optional[int],
     seed: int,
     use_shadow_projection: bool = False,
+    rotation_enabled: bool = False,
+    rotation_min_deg: float = -45.0,
+    rotation_max_deg: float = 45.0,
+    rotation_step_deg: float = 5.0,
+    rotation_default_deg: float = 0.0,
 ):
     """
     Worker process that runs BatchedSunlightVecEnv on a single GPU.
@@ -685,6 +728,11 @@ def _gpu_worker(
                     force_cpu=False,
                     scene_path=scene_path,
                     deferred_simulation=True,
+                    rotation_enabled=rotation_enabled,
+                    rotation_min_deg=rotation_min_deg,
+                    rotation_max_deg=rotation_max_deg,
+                    rotation_step_deg=rotation_step_deg,
+                    rotation_default_deg=rotation_default_deg,
                 )
             else:
                 env = EpisodeMonitorEnv(
@@ -694,6 +742,11 @@ def _gpu_worker(
                     force_cpu=False,
                     scene_path=scene_path,
                     deferred_simulation=True,
+                    rotation_enabled=rotation_enabled,
+                    rotation_min_deg=rotation_min_deg,
+                    rotation_max_deg=rotation_max_deg,
+                    rotation_step_deg=rotation_step_deg,
+                    rotation_default_deg=rotation_default_deg,
                 )
             env.reset(seed=seed + i)
             envs.append(env)

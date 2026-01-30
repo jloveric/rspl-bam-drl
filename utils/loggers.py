@@ -231,7 +231,7 @@ class ExperimentLogger:
             episode: Episode number
             reward: Episode reward
             num_buildings: Number of buildings placed
-            buildings: List of building center coordinates
+            buildings: List of building center coordinates (optionally with rotation)
             **kwargs: Additional metrics
         """
         entry = {

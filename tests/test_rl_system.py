@@ -6,6 +6,7 @@ and basic step functionality.
 """
 import sys
 import numpy as np
+import pytest
 
 # Add project root to path
 sys.path.insert(0, '.')
@@ -31,6 +32,8 @@ try:
     print("  [PASS] All modules imported successfully")
 except Exception as e:
     print(f"  [FAIL] Import error: {e}")
+    if "stable_baselines3" in str(e):
+        pytest.skip("stable_baselines3 not installed", allow_module_level=True)
     sys.exit(1)
 
 # Test 2: Verify fixed constants
@@ -152,17 +155,21 @@ print("\n[Test 7] Testing action-to-coordinate mapping...")
 # Use environment's total_actions for last action test
 # With BUILDING_WIDTH=35: valid_x_min=17, valid_x_max=183, num_valid_x=167
 env_total_actions = env.total_actions
+default_rotation = env.rotation_default_deg
+default_rotation_idx = env.default_rotation_index
+base_action = default_rotation_idx * env.num_positions
 test_cases = [
-    (0, (17, 8)),           # First action -> first valid coordinate
-    (166, (183, 8)),        # Last x at first y (167 positions: 0-166)
-    (167, (17, 9)),         # First x at second y
-    (env_total_actions - 1, (env.valid_x_max, env.valid_y_max)),  # Last action
+    (base_action + 0, (17, 8, default_rotation)),  # First action (default rotation)
+    (base_action + (env.num_valid_x - 1), (183, 8, default_rotation)),
+    (base_action + env.num_valid_x, (17, 9, default_rotation)),
+    (base_action + (env.num_positions - 1), (env.valid_x_max, env.valid_y_max, default_rotation)),
+    (env_total_actions - 1, (env.valid_x_max, env.valid_y_max, env.rotation_angles[-1])),
 ]
 mapping_ok = True
 for action, expected_coord in test_cases:
-    x, y = env._action_to_coords(action)
-    if (x, y) != expected_coord:
-        print(f"  [FAIL] Action {action}: expected {expected_coord}, got ({x}, {y})")
+    x, y, rotation = env._action_to_coords(action)
+    if (x, y, rotation) != expected_coord:
+        print(f"  [FAIL] Action {action}: expected {expected_coord}, got ({x}, {y}, {rotation})")
         mapping_ok = False
 if mapping_ok:
     print("  [PASS] Action-to-coordinate mapping correct")
@@ -170,8 +177,8 @@ if mapping_ok:
 # Test 8: Test coordinate-to-action reverse mapping
 print("\n[Test 8] Testing coordinate-to-action reverse mapping...")
 reverse_ok = True
-for original_action, (x, y) in test_cases:
-    recovered_action = env._coords_to_action(x, y)
+for original_action, (x, y, rotation) in test_cases:
+    recovered_action = env._coords_to_action(x, y, rotation)
     if recovered_action != original_action:
         print(f"  [FAIL] Coord ({x},{y}): expected action {original_action}, got {recovered_action}")
         reverse_ok = False
@@ -193,7 +200,7 @@ boundary_tests = [
 ]
 boundary_ok = True
 for (x, y), expected_valid, desc in boundary_tests:
-    is_valid, reason = env._check_placement_validity(x, y)
+    is_valid, reason = env._check_placement_validity(x, y, default_rotation)
     if is_valid != expected_valid:
         print(f"  [FAIL] ({x},{y}) {desc}: expected {expected_valid}, got {is_valid}")
         boundary_ok = False
@@ -239,7 +246,7 @@ for (x, y), expected_valid, desc in spacing_tests:
     if not (VALID_X_MIN <= x <= VALID_X_MAX and VALID_Y_MIN <= y <= VALID_Y_MAX):
         print(f"  [SKIP] ({x},{y}) {desc}: out of valid range")
         continue
-    is_valid, reason = env._check_placement_validity(int(x), int(y))
+    is_valid, reason = env._check_placement_validity(int(x), int(y), default_rotation)
     if is_valid != expected_valid:
         print(f"  [FAIL] ({x},{y}) {desc}: expected {expected_valid}, got {is_valid} (reason: {reason})")
         spacing_ok = False
@@ -251,7 +258,7 @@ print("\n[Test 11] Testing environment step...")
 env.reset(seed=42)
 try:
     # Take a valid action (center of site)
-    action = env._coords_to_action(100, 100)
+    action = env._coords_to_action(100, 100, default_rotation)
     obs, reward, terminated, truncated, info = env.step(action)
     
     print(f"  Action: place building at (100, 100)")
@@ -284,7 +291,7 @@ test_positions = [
 ]
 
 for x, y in test_positions:
-    action = env._coords_to_action(x, y)
+    action = env._coords_to_action(x, y, default_rotation)
     obs, reward, terminated, truncated, info = env.step(action)
     if info.get('placement_valid'):
         valid_placements += 1
@@ -335,7 +342,7 @@ try:
     print(f"  Initial valid actions: {initial_valid}")
     
     # Place a building and check mask updates
-    action = env._coords_to_action(100, 100)
+    action = env._coords_to_action(100, 100, default_rotation)
     env.step(action)
     mask_after = env.get_action_mask()
     valid_after = np.sum(mask_after)
@@ -530,7 +537,7 @@ def test_real_simulation():
     ]
     
     for i, (x, y) in enumerate(test_buildings):
-        action = env._coords_to_action(x, y)
+        action = env._coords_to_action(x, y, default_rotation)
         obs, reward, terminated, truncated, info = env.step(action)
         print(f"  Placed building {i+1} at ({x}, {y}): valid={info.get('placement_valid')}")
         if terminated:
@@ -602,7 +609,7 @@ def run_real_training_5_episodes():
             
             # Select random valid action
             action = np.random.choice(valid_actions)
-            x, y = env._action_to_coords(action)
+            x, y, _rotation = env._action_to_coords(action)
             
             obs, reward, terminated, truncated, info = env.step(action)
             

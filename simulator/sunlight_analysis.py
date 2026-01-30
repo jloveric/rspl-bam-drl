@@ -516,12 +516,19 @@ class SunlightAnalyzer:
         return {"avg_time": avg_time, "fps": fps}
 
 
-def save_result_for_gh(building_positions: List[Tuple[int, int]], 
-                      visible_counts: List[int], 
-                      output_path: str):
+def save_result_for_gh(
+    building_positions: List[Tuple[int, int]],
+    visible_counts: List[int],
+    output_path: str
+):
     """将结果保存为JSON文件"""
+    sanitized_positions = []
+    for pos in building_positions:
+        if len(pos) >= 2:
+            sanitized_positions.append([int(pos[0]), int(pos[1])])
+    
     result = {
-        "building_positions": building_positions,
+        "building_positions": sanitized_positions,
         "visible_counts": visible_counts
     }
     
