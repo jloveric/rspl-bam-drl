@@ -1,0 +1,21 @@
+# Mask Scene 09: Irregular quadrilateral — diagonal slice
+# =============================================================================
+# A strongly skewed quadrilateral where the top and bottom edges are diagonal,
+# creating a shape that leans from top-left to bottom-right.
+# =============================================================================
+
+name: "mask_scene_09"
+description: "Irregular quadrilateral — diagonal slice across the map"
+
+site:
+  width: 400
+  height: 400
+
+boundary:
+  - [0, 0]
+  - [100, 0]
+  - [400, 100]
+  - [300, 400]
+  - [0, 400]
+
+obstacles: []

@@ -1,0 +1,21 @@
+# Mask Scene 06: Pentagon — right side tapered
+# =============================================================================
+# A pentagonal boundary where the right side narrows to a point at (400, 250).
+# The top-right and bottom-right corners are cut diagonally.
+# =============================================================================
+
+name: "mask_scene_06"
+description: "Pentagon boundary — right side tapers to a point"
+
+site:
+  width: 400
+  height: 400
+
+boundary:
+  - [0, 0]
+  - [250, 0]
+  - [400, 250]
+  - [250, 400]
+  - [0, 400]
+
+obstacles: []

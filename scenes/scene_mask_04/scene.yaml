@@ -1,0 +1,22 @@
+# Mask Scene 04: L-shaped boundary with diagonal edge
+# =============================================================================
+# Top-right region excluded, but the inner boundary is a diagonal line from
+# (250, 0) to (300, 200), creating a trapezoidal notch.
+# =============================================================================
+
+name: "mask_scene_04"
+description: "L-shaped boundary with diagonal inner edge — trapezoidal top-right notch"
+
+site:
+  width: 400
+  height: 400
+
+boundary:
+  - [0, 0]
+  - [250, 0]
+  - [300, 200]
+  - [400, 200]
+  - [400, 400]
+  - [0, 400]
+
+obstacles: []

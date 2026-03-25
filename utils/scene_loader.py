@@ -4,11 +4,17 @@ Scene Loader Module
 Provides dataclasses and utilities for loading scene files that define
 site obstacles (fountains, edge obstructions, etc.) which block building
 placement and cast shadows in sunlight simulation.
+
+Scenes can optionally define a polygon boundary that restricts the
+buildable area to an irregular region within the site grid.
 """
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional, Tuple
+
+import numpy as np
 import yaml
+from matplotlib.path import Path as MplPath
 
 
 @dataclass
@@ -116,7 +122,9 @@ class Scene:
     Represents a complete scene configuration.
     
     A scene defines the site layout including any obstacles that affect
-    building placement and sunlight simulation.
+    building placement and sunlight simulation.  Optionally includes a
+    polygon *boundary* that restricts the buildable area to an irregular
+    sub-region of the site grid.
     
     Attributes:
         name: Human-readable scene identifier
@@ -124,12 +132,21 @@ class Scene:
         obstacles: List of obstacles in the scene
         site_width: Site width in meters (East-West dimension)
         site_height: Site height in meters (North-South dimension)
+        boundary: Optional polygon vertices [[x,y], ...] defining the
+                  buildable region.  Positions outside this polygon are
+                  treated as invalid for placement.  ``None`` means the
+                  entire site is buildable (backward-compatible default).
     """
     name: str
     description: str = ""
     obstacles: List[Obstacle] = field(default_factory=list)
-    site_width: int = 200   # Default for backward compatibility
-    site_height: int = 200  # Default for backward compatibility
+    site_width: int = 200
+    site_height: int = 200
+    boundary: Optional[List[List[float]]] = None
+
+    _boundary_mask_cache: Optional[np.ndarray] = field(
+        default=None, init=False, repr=False, compare=False,
+    )
     
     def get_obstacle_positions(self) -> List[Tuple[int, int]]:
         """
@@ -139,6 +156,44 @@ class Scene:
             List of (x, y) tuples for each obstacle
         """
         return [(obs.x, obs.y) for obs in self.obstacles]
+
+    def get_boundary_mask(self) -> np.ndarray:
+        """
+        Rasterize the boundary polygon into a boolean mask.
+
+        Returns:
+            (site_height, site_width) boolean ndarray where ``True``
+            means the position is inside the boundary (buildable).
+            If no boundary is defined, every position is ``True``.
+        """
+        if self._boundary_mask_cache is not None:
+            return self._boundary_mask_cache
+
+        if self.boundary is None:
+            mask = np.ones((self.site_height, self.site_width), dtype=bool)
+        else:
+            xs = np.arange(self.site_width)
+            ys = np.arange(self.site_height)
+            xx, yy = np.meshgrid(xs, ys)
+            points = np.column_stack([xx.ravel(), yy.ravel()])
+
+            verts = self.boundary + [self.boundary[0]]
+            codes = (
+                [MplPath.MOVETO]
+                + [MplPath.LINETO] * (len(verts) - 2)
+                + [MplPath.CLOSEPOLY]
+            )
+            polygon = MplPath(verts, codes)
+            mask = polygon.contains_points(points).reshape(
+                self.site_height, self.site_width
+            )
+
+        self._boundary_mask_cache = mask
+        return mask
+
+    def has_boundary(self) -> bool:
+        """Return True if a non-empty polygon boundary is defined."""
+        return self.boundary is not None and len(self.boundary) >= 3
     
     def is_position_blocked(
         self, 
@@ -168,7 +223,7 @@ class Scene:
     
     def to_dict(self) -> dict:
         """Convert scene to dictionary representation."""
-        return {
+        result: dict = {
             'name': self.name,
             'description': self.description,
             'site': {
@@ -177,6 +232,9 @@ class Scene:
             },
             'obstacles': [obs.to_dict() for obs in self.obstacles],
         }
+        if self.boundary is not None:
+            result['boundary'] = self.boundary
+        return result
     
     @classmethod
     def from_dict(cls, data: dict) -> 'Scene':
@@ -185,14 +243,20 @@ class Scene:
             Obstacle.from_dict(obs_data) 
             for obs_data in data.get('obstacles', [])
         ]
-        # Parse site dimensions with defaults for backward compatibility
         site_data = data.get('site', {})
+
+        raw_boundary = data.get('boundary')
+        boundary: Optional[List[List[float]]] = None
+        if raw_boundary is not None and len(raw_boundary) >= 3:
+            boundary = [[float(p[0]), float(p[1])] for p in raw_boundary]
+
         return cls(
             name=data.get('name', 'unnamed'),
             description=data.get('description', ''),
             obstacles=obstacles,
             site_width=int(site_data.get('width', 200)),
             site_height=int(site_data.get('height', 200)),
+            boundary=boundary,
         )
     
     @classmethod

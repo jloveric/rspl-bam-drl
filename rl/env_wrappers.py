@@ -9,8 +9,12 @@ Classes defined in __main__ cannot be pickled properly when using multiprocessin
 with 'spawn' start method, so we need them in a separate importable module.
 """
 import math
+import sys
+import traceback
+from typing import Any, Dict, List, Optional, Tuple
+
 import numpy as np
-from typing import List, Dict, Any, Optional, Tuple
+import torch
 
 # Import the base environment and constants
 from envs.building_layout_env import (
@@ -42,8 +46,8 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
     
     Curriculum Learning:
     - Start with curriculum_target = 1
-    - Advance curriculum when 80% of last 100 episodes achieve target
-    - Give large reward for exceeding current target
+    - Use fast early-catchup reward shaping while lessons are still easy
+    - Taper to stricter near-frontier/frontier shaping once the target nears the best
     
     Exploration Bonus:
     - Reward for placing buildings in underutilized quadrants
@@ -55,7 +59,7 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
       the specific placement sequences that lead to high building counts
     - Adds similarity bonus for placements that match reference layouts
     
-    Termination: When 95% of last 100 episodes achieve historical best.
+    Termination: Controlled by TerminationCallback using strict frontier mastery rules.
     """
     # =========================================================================
     # CLASS-LEVEL CONFIGURATION (defaults, set once at training start)
@@ -65,14 +69,39 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
     # Default curriculum parameters (can be overridden before training)
     curriculum_target = 1        # Initial target (set to 1 at start)
     reliability_window = 100     # Episodes to evaluate success rate
+    early_reliability_window = 100
     curriculum_threshold = 0.8   # 80% must hit target to advance curriculum
+    early_curriculum_threshold = 0.8
     termination_threshold = 0.95 # 95% must hit best to terminate
+    early_curriculum_step = 1
+    near_frontier_gap = 0
+    frontier_activation_buildings = 0
+    early_target_lead = 0
+    curriculum_band = 0
+    helper_activation_target = 1
+    fast_start_target_max = 0
     
     # Reward shaping parameters (constants)
     exploration_bonus_scale = 0.5  # Bonus for exploring underused quadrants
     hindsight_bonus_scale = 0.3    # Bonus multiplier for remaining valid spots
+    curriculum_excess_bonus = 10.0  # Bonus per building above curriculum target
+    curriculum_meet_bonus = 2.0    # Bonus for exactly meeting curriculum target
+    curriculum_penalty_scale = 1.0  # Penalty per building below curriculum target
+    early_curriculum_excess_bonus = 10.0
+    early_curriculum_meet_bonus = 2.0
+    early_curriculum_penalty_scale = 1.0
+    near_target_bonus_scale = 0.0
+    early_near_target_bonus_scale = 0.0
     guided_exploration_prob = 0.15  # 15% chance to start from partial reference layout
+    early_guided_exploration_prob = 0.35
+    guided_frontier_multiplier = 2.0  # Double guided starts when matching best
     reference_similarity_bonus = 0.5  # Bonus for placing near reference positions
+    early_reference_similarity_bonus = 0.75
+    min_reference_buildings_for_guided = 2
+    early_guided_prefix_reserve = 1
+    early_guided_episode_budget = 4
+    early_similarity_placement_budget = 12
+    early_guidance_decay_floor = 0.25
     
     # TensorBoard writer (set externally, main process only)
     tb_writer = None
@@ -100,6 +129,13 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
         self._reference_building_count = 0  # Building count of reference layout
         self._using_guided_start = False  # Whether current episode started from partial layout
         self._guided_start_positions = set()  # Positions from guided start (for reward shaping)
+        self._guided_episodes_since_reference = 0
+        self._guided_placements_since_reference = 0
+        self._reference_generation = 0
+        self.set_frontier_context(
+            self._synced_curriculum_target,
+            self._synced_best_buildings,
+        )
     
     def __getstate__(self):
         """Make the environment picklable for SubprocVecEnv."""
@@ -112,29 +148,17 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
         """Restore the environment from pickle."""
         self.__dict__.update(state)
     
-    def _normalize_buildings_with_rotation(
+    def _normalize_buildings(
         self,
         buildings: List[Any],
-    ) -> List[Tuple[int, int, float]]:
-        """
-        Normalize building tuples to include rotation.
-        
-        Args:
-            buildings: List of (x, y) or (x, y, rotation_deg) tuples
-        
-        Returns:
-            List of (x, y, rotation_deg) tuples
-        """
-        normalized = []
+    ) -> List[Tuple[int, int]]:
+        """Normalize building tuples to plain `(x, y)` positions."""
+        normalized: List[Tuple[int, int]] = []
         for building in buildings:
             if building is None:
                 continue
-            if len(building) >= 3:
-                x, y, rotation = building[0], building[1], building[2]
-            else:
-                x, y = building[0], building[1]
-                rotation = self.rotation_default_deg
-            normalized.append((int(x), int(y), float(rotation)))
+            x, y = building[0], building[1]
+            normalized.append((int(x), int(y)))
         return normalized
     
     def step(self, action):
@@ -149,20 +173,19 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
         if info.get('placement_valid', False) and len(self.buildings) > 0:
             bx, by = self.buildings[-1][:2]
             quadrant = self._get_quadrant(bx, by)
-            
+
             # Bonus inversely proportional to quadrant usage (use local EMA)
             usage = self._local_quadrant_ema[quadrant]
             exploration_bonus = EpisodeMonitorEnv.exploration_bonus_scale * (0.25 - usage) * 4
             exploration_bonus = max(0, exploration_bonus)  # Only positive bonus
             reward += exploration_bonus
             info['exploration_bonus'] = exploration_bonus
-            
-            # Add reference similarity bonus (experience-guided exploration)
-            # Only apply when curriculum target is high (near best) to help learn specific patterns
-            if self._synced_curriculum_target >= self._synced_best_buildings - 1:
+
+            if self._should_apply_similarity_bonus(len(self.buildings)):
                 similarity_bonus = self._compute_reference_similarity_bonus(bx, by)
                 reward += similarity_bonus
                 info['similarity_bonus'] = similarity_bonus
+                self._record_similarity_guidance_use(similarity_bonus)
         
         # Add curriculum-based terminal reward adjustment
         if terminated:
@@ -172,22 +195,12 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
             target = self._synced_curriculum_target
             best = self._synced_best_buildings
             
-            # Large bonus for exceeding current curriculum target
-            if num_buildings > target:
-                excess = num_buildings - target
-                bonus = 10.0 * excess  # Large reward for exceeding target
-                reward += bonus
-                info['curriculum_bonus'] = bonus
-            # Small bonus for meeting target
-            elif num_buildings == target:
-                reward += 2.0
-                info['curriculum_bonus'] = 2.0
-            # Penalty for falling below target
-            else:
-                shortfall = target - num_buildings
-                penalty = -1.0 * shortfall
-                reward += penalty
-                info['curriculum_bonus'] = penalty
+            curriculum_bonus = self._compute_curriculum_terminal_adjustment(
+                num_buildings=num_buildings,
+                target=target,
+            )
+            reward += curriculum_bonus
+            info['curriculum_bonus'] = curriculum_bonus
             
             # Hindsight bonus: reward for valid spots remaining (could have done better)
             # This teaches the agent that ending with valid spots is suboptimal
@@ -219,15 +232,192 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
         qy = 1 if y >= self.site_height // 2 else 0
         return qx + 2 * qy
     
-    def sync_curriculum_state(self, curriculum_target: int, best_buildings: int):
+    def _apply_synced_curriculum_config(
+        self,
+        curriculum_config: Optional[Dict[str, Any]],
+    ) -> None:
+        """Apply curriculum/reward config pushed from the main process."""
+        if not curriculum_config:
+            return
+
+        config_keys = (
+            "reliability_window",
+            "early_reliability_window",
+            "curriculum_threshold",
+            "early_curriculum_threshold",
+            "termination_threshold",
+            "early_curriculum_step",
+            "fast_start_target_max",
+            "near_frontier_gap",
+            "frontier_activation_buildings",
+            "early_target_lead",
+            "curriculum_band",
+            "helper_activation_target",
+            "curriculum_excess_bonus",
+            "curriculum_meet_bonus",
+            "curriculum_penalty_scale",
+            "early_curriculum_excess_bonus",
+            "early_curriculum_meet_bonus",
+            "early_curriculum_penalty_scale",
+            "near_target_bonus_scale",
+            "early_near_target_bonus_scale",
+            "guided_exploration_prob",
+            "early_guided_exploration_prob",
+            "guided_frontier_multiplier",
+            "reference_similarity_bonus",
+            "early_reference_similarity_bonus",
+            "min_reference_buildings_for_guided",
+            "early_guided_prefix_reserve",
+            "early_guided_episode_budget",
+            "early_similarity_placement_budget",
+            "early_guidance_decay_floor",
+        )
+        for key in config_keys:
+            if key in curriculum_config:
+                setattr(EpisodeMonitorEnv, key, curriculum_config[key])
+
+    def sync_curriculum_state(
+        self,
+        curriculum_target: int,
+        best_buildings: int,
+        curriculum_config: Optional[Dict[str, Any]] = None,
+    ) -> None:
         """
         Sync curriculum state from the main process callback.
         
         This is called via env_method() to update worker processes in SubprocVecEnv,
         since class-level variables don't sync across process boundaries.
         """
+        self._apply_synced_curriculum_config(curriculum_config)
         self._synced_curriculum_target = curriculum_target
         self._synced_best_buildings = best_buildings
+        self.set_frontier_context(curriculum_target, best_buildings)
+
+    def _get_reference_guidance_cutoff(self) -> int:
+        """Return the episode depth where reference guidance should taper off."""
+        target = max(self._synced_curriculum_target, 0)
+        regime = self._get_training_regime()
+        if regime == "early_catchup":
+            return target + 1
+        if regime == "near_frontier":
+            return target
+        return max(target - 1, 0)
+
+    def _is_frontier_mastery_active(self) -> bool:
+        """Return True once the controller should use frontier-aware strict behavior."""
+        return (
+            self._synced_best_buildings >= EpisodeMonitorEnv.frontier_activation_buildings
+        )
+
+    def _has_reference_guidance(self) -> bool:
+        """Return True when a sufficiently large reference layout is available."""
+        return len(self._reference_layout) >= EpisodeMonitorEnv.min_reference_buildings_for_guided
+
+    def _is_near_frontier_guidance_active(self) -> bool:
+        """Return True once the curriculum target reaches the current best frontier."""
+        return self._synced_curriculum_target >= self._synced_best_buildings - 1
+
+    def _is_early_guidance_active(self) -> bool:
+        """Return True when early catch-up should benefit from best-layout guidance."""
+        return (
+            self._synced_best_buildings > 0
+            and self._synced_curriculum_target < self._synced_best_buildings - 1
+            and self._has_reference_guidance()
+        )
+
+    def _helper_shaping_active(self) -> bool:
+        """Legacy algorithm keeps helper shaping available throughout training."""
+        return True
+
+    def _get_training_regime(self) -> str:
+        """Legacy algorithm uses one standard curriculum regime."""
+        return "standard"
+
+    def _get_curriculum_band_floor(self, target: int) -> int:
+        """Return the minimum building count that is considered near-target."""
+        if target <= 0:
+            return 0
+        return max(target - EpisodeMonitorEnv.curriculum_band, 1)
+
+    def _is_near_frontier_target(self) -> bool:
+        """Return True once the synced target reaches the configured frontier band."""
+        return self._get_training_regime() != "early_catchup"
+
+    def _get_active_curriculum_reward_scales(self) -> Tuple[float, float, float]:
+        """Return the standard terminal curriculum shaping scales."""
+        return (
+            EpisodeMonitorEnv.curriculum_excess_bonus,
+            EpisodeMonitorEnv.curriculum_meet_bonus,
+            EpisodeMonitorEnv.curriculum_penalty_scale,
+        )
+
+    def _get_active_near_target_bonus_scale(self) -> float:
+        """Return the dense near-target bonus scale for the standard regime."""
+        return EpisodeMonitorEnv.near_target_bonus_scale
+
+    def _get_active_guided_exploration_prob(self) -> float:
+        """Return the guided-start base probability for the active guidance mode."""
+        if self._is_early_guidance_active():
+            return self._get_annealed_guidance_value(
+                standard_value=EpisodeMonitorEnv.guided_exploration_prob,
+                boosted_value=EpisodeMonitorEnv.early_guided_exploration_prob,
+                uses=self._guided_episodes_since_reference,
+                budget=EpisodeMonitorEnv.early_guided_episode_budget,
+            )
+        return EpisodeMonitorEnv.guided_exploration_prob
+
+    def _get_active_reference_similarity_bonus(self) -> float:
+        """Return the similarity-bonus scale for the active guidance mode."""
+        if self._is_early_guidance_active():
+            return self._get_annealed_guidance_value(
+                standard_value=EpisodeMonitorEnv.reference_similarity_bonus,
+                boosted_value=EpisodeMonitorEnv.early_reference_similarity_bonus,
+                uses=self._guided_placements_since_reference,
+                budget=EpisodeMonitorEnv.early_similarity_placement_budget,
+            )
+        return EpisodeMonitorEnv.reference_similarity_bonus
+
+    def _get_annealed_guidance_scale(self, uses: int, budget: int) -> float:
+        """Return the remaining fraction of the early-guidance boost."""
+        floor = min(max(float(EpisodeMonitorEnv.early_guidance_decay_floor), 0.0), 1.0)
+        if budget <= 0:
+            return floor
+
+        clipped_uses = max(uses, 0)
+        progress = min(clipped_uses / budget, 1.0)
+        return 1.0 - ((1.0 - floor) * progress)
+
+    def _get_annealed_guidance_value(
+        self,
+        standard_value: float,
+        boosted_value: float,
+        uses: int,
+        budget: int,
+    ) -> float:
+        """Blend a boosted early-guidance value back toward the standard baseline."""
+        anneal_scale = self._get_annealed_guidance_scale(uses=uses, budget=budget)
+        return standard_value + ((boosted_value - standard_value) * anneal_scale)
+
+    def _should_apply_similarity_bonus(self, num_buildings: int) -> bool:
+        """Use reference guidance near the frontier and narrowly during early catch-up."""
+        if self._is_near_frontier_guidance_active():
+            return True
+        if self._is_early_guidance_active():
+            return num_buildings <= max(self._synced_curriculum_target, 1)
+        return False
+
+    def _should_offer_guided_start(self) -> bool:
+        """Allow guided starts near the frontier and during capped early catch-up."""
+        prefix_limit = self._get_guided_start_prefix_limit()
+        return (
+            (
+                self._is_near_frontier_guidance_active()
+                or self._is_early_guidance_active()
+            )
+            and self._synced_best_buildings > 0
+            and self._has_reference_guidance()
+            and 0 < prefix_limit < max(self._synced_curriculum_target, 1)
+        )
     
     def get_synced_curriculum_state(self) -> tuple:
         """
@@ -239,6 +429,43 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
             Tuple of (curriculum_target, best_buildings)
         """
         return (self._synced_curriculum_target, self._synced_best_buildings)
+
+    def get_synced_curriculum_config(self) -> Dict[str, Any]:
+        """Return reward-shaping config for worker-sync verification."""
+        return {
+            "reliability_window": EpisodeMonitorEnv.reliability_window,
+            "early_reliability_window": EpisodeMonitorEnv.early_reliability_window,
+            "curriculum_threshold": EpisodeMonitorEnv.curriculum_threshold,
+            "early_curriculum_threshold": EpisodeMonitorEnv.early_curriculum_threshold,
+            "termination_threshold": EpisodeMonitorEnv.termination_threshold,
+            "early_curriculum_step": EpisodeMonitorEnv.early_curriculum_step,
+            "fast_start_target_max": EpisodeMonitorEnv.fast_start_target_max,
+            "near_frontier_gap": EpisodeMonitorEnv.near_frontier_gap,
+            "frontier_activation_buildings": EpisodeMonitorEnv.frontier_activation_buildings,
+            "early_target_lead": EpisodeMonitorEnv.early_target_lead,
+            "curriculum_band": EpisodeMonitorEnv.curriculum_band,
+            "helper_activation_target": EpisodeMonitorEnv.helper_activation_target,
+            "curriculum_excess_bonus": EpisodeMonitorEnv.curriculum_excess_bonus,
+            "curriculum_meet_bonus": EpisodeMonitorEnv.curriculum_meet_bonus,
+            "curriculum_penalty_scale": EpisodeMonitorEnv.curriculum_penalty_scale,
+            "early_curriculum_excess_bonus": EpisodeMonitorEnv.early_curriculum_excess_bonus,
+            "early_curriculum_meet_bonus": EpisodeMonitorEnv.early_curriculum_meet_bonus,
+            "early_curriculum_penalty_scale": EpisodeMonitorEnv.early_curriculum_penalty_scale,
+            "near_target_bonus_scale": EpisodeMonitorEnv.near_target_bonus_scale,
+            "early_near_target_bonus_scale": EpisodeMonitorEnv.early_near_target_bonus_scale,
+            "guided_exploration_prob": EpisodeMonitorEnv.guided_exploration_prob,
+            "early_guided_exploration_prob": EpisodeMonitorEnv.early_guided_exploration_prob,
+            "guided_frontier_multiplier": EpisodeMonitorEnv.guided_frontier_multiplier,
+            "reference_similarity_bonus": EpisodeMonitorEnv.reference_similarity_bonus,
+            "early_reference_similarity_bonus": EpisodeMonitorEnv.early_reference_similarity_bonus,
+            "min_reference_buildings_for_guided": EpisodeMonitorEnv.min_reference_buildings_for_guided,
+            "early_guided_prefix_reserve": EpisodeMonitorEnv.early_guided_prefix_reserve,
+            "early_guided_episode_budget": EpisodeMonitorEnv.early_guided_episode_budget,
+            "early_similarity_placement_budget": (
+                EpisodeMonitorEnv.early_similarity_placement_budget
+            ),
+            "early_guidance_decay_floor": EpisodeMonitorEnv.early_guidance_decay_floor,
+        }
     
     def get_reference_layout(self) -> tuple:
         """
@@ -266,6 +493,8 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
         if layout is None:
             self._reference_layout = []
             self._reference_building_count = 0
+            self._guided_episodes_since_reference = 0
+            self._guided_placements_since_reference = 0
             return
         
         # Validate that layout is iterable and has length
@@ -275,11 +504,15 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
             # layout doesn't support len() - not a valid layout
             self._reference_layout = []
             self._reference_building_count = 0
+            self._guided_episodes_since_reference = 0
+            self._guided_placements_since_reference = 0
             return
         
         if layout_len == 0:
             self._reference_layout = []
             self._reference_building_count = 0
+            self._guided_episodes_since_reference = 0
+            self._guided_placements_since_reference = 0
             return
         
         # Validate that each position has at least 2 elements
@@ -297,19 +530,33 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
                 if pos_len < 2:
                     continue  # Skip entries with fewer than 2 elements
                 x, y = int(pos[0]), int(pos[1])
-                rotation = float(pos[2]) if pos_len >= 3 else float(self.rotation_default_deg)
                 # Basic bounds check
                 if 0 <= x < self.site_width and 0 <= y < self.site_height:
-                    validated_layout.append((x, y, rotation))
+                    validated_layout.append((x, y))
             
             self._reference_layout = validated_layout
             self._reference_building_count = building_count if validated_layout else 0
+            if validated_layout:
+                self._reference_generation += 1
+            self._guided_episodes_since_reference = 0
+            self._guided_placements_since_reference = 0
         except (TypeError, ValueError, IndexError) as e:
             # On any error, clear the reference layout
-            import sys
-            print(f"Warning: Invalid reference layout, clearing: {e}", file=sys.stderr)
+            print(f"Warning: Invalid reference layout, clearing: {e}", file=sys.stderr, flush=True)
             self._reference_layout = []
             self._reference_building_count = 0
+            self._guided_episodes_since_reference = 0
+            self._guided_placements_since_reference = 0
+
+    def _record_guided_episode_use(self) -> None:
+        """Track successful early guided resets for annealing."""
+        if self._is_early_guidance_active():
+            self._guided_episodes_since_reference += 1
+
+    def _record_similarity_guidance_use(self, similarity_bonus: float) -> None:
+        """Track early similarity shaping uses for annealing."""
+        if similarity_bonus > 0.0 and self._is_early_guidance_active():
+            self._guided_placements_since_reference += 1
     
     def _compute_reference_similarity_bonus(self, x: int, y: int) -> float:
         """
@@ -322,10 +569,11 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
         
         # Check if this position is close to any reference position not yet placed
         min_distance = float('inf')
-        for ref_x, ref_y, _rot in self._reference_layout:
+        for ref_x, ref_y in self._reference_layout:
             # Skip positions that might already be placed (approximately)
             already_placed = False
-            for bx, by, _rot in self.buildings[:-1]:  # Exclude current placement
+            for building in self.buildings[:-1]:  # Exclude current placement
+                bx, by = int(building[0]), int(building[1])
                 if abs(bx - ref_x) < 5 and abs(by - ref_y) < 5:
                     already_placed = True
                     break
@@ -339,8 +587,63 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
         
         # Bonus inversely proportional to distance (max 0.5 when exact match)
         # Bonus = 0.5 * exp(-distance / 20) - close placements get higher bonus
-        bonus = EpisodeMonitorEnv.reference_similarity_bonus * np.exp(-min_distance / 20.0)
+        bonus = self._get_active_reference_similarity_bonus() * np.exp(-min_distance / 20.0)
         return bonus
+
+    def _compute_curriculum_terminal_adjustment(
+        self,
+        num_buildings: int,
+        target: int,
+    ) -> float:
+        """Return the curriculum terminal reward adjustment for an episode result."""
+        excess_bonus, meet_bonus, penalty_scale = self._get_active_curriculum_reward_scales()
+        if num_buildings > target:
+            excess = num_buildings - target
+            return excess_bonus * excess
+        if num_buildings == target:
+            return meet_bonus
+        shortfall = target - num_buildings
+        return -penalty_scale * shortfall
+
+    def _compute_near_target_bonus(
+        self,
+        num_buildings: int,
+        target: int,
+    ) -> float:
+        """Dense near-target shaping is disabled in the rolled-back controller."""
+        del num_buildings, target
+        return 0.0
+
+    def _guided_start_probability(self) -> float:
+        """Return the guided-start probability for the current frontier state."""
+        guided_prob = self._get_active_guided_exploration_prob()
+        if self._synced_curriculum_target >= self._synced_best_buildings:
+            guided_prob *= EpisodeMonitorEnv.guided_frontier_multiplier
+        return min(max(guided_prob, 0.0), 1.0)
+
+    def _get_guided_start_prefix_limit(self) -> int:
+        """Return the maximum reference prefix length allowed for the current lesson."""
+        if not self._reference_layout:
+            return 0
+
+        reserve = max(EpisodeMonitorEnv.early_guided_prefix_reserve, 0)
+        target_limit = max(self._synced_curriculum_target - reserve, 1)
+        return min(len(self._reference_layout), target_limit)
+
+    def _select_guided_start_positions(self) -> List[Tuple[int, int]]:
+        """Sample the prefix of a partial reference layout."""
+        n_ref = len(self._reference_layout)
+        prefix_limit = self._get_guided_start_prefix_limit()
+        if n_ref <= 0 or prefix_limit <= 0:
+            return []
+
+        low = min(max(1, n_ref // 3), prefix_limit)
+        high = min(max(low, int(n_ref * 0.7)), prefix_limit)
+        if high <= low:
+            n_start = low
+        else:
+            n_start = int(self.np_random.integers(low, high + 1))
+        return list(self._reference_layout[:n_start])
     
     def _update_quadrant_usage(self):
         """Update local EMA of quadrant usage based on this episode."""
@@ -349,7 +652,8 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
         
         # Count buildings per quadrant
         counts = [0, 0, 0, 0]
-        for bx, by, _rot in self.buildings:
+        for building in self.buildings:
+            bx, by = int(building[0]), int(building[1])
             q = self._get_quadrant(bx, by)
             counts[q] += 1
         
@@ -371,29 +675,22 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
         self._episode_buildings = 0
         self._using_guided_start = False
         self._guided_start_positions = set()
+        self.set_frontier_context(
+            self._synced_curriculum_target,
+            self._synced_best_buildings,
+        )
         
         # First, do the standard reset
         obs, info = super().reset(**kwargs)
         
         # Experience-guided exploration: occasionally start from partial reference layout
         # This helps the model learn specific placement sequences that lead to high counts
-        if (self._reference_layout and 
-            self._synced_curriculum_target >= self._synced_best_buildings - 1 and
-            len(self._reference_layout) > 3):
-            
-            # Random chance to use guided start (increases when stuck)
-            # Higher probability when curriculum target equals best (harder to improve)
-            guided_prob = EpisodeMonitorEnv.guided_exploration_prob
-            if self._synced_curriculum_target >= self._synced_best_buildings:
-                guided_prob *= 2  # Double probability when trying to match best
-            
-            # BUG FIX: Use environment's seeded random generator for reproducibility
-            # np.random.random() uses global state, self.np_random is seeded per environment
-            if self.np_random.random() < guided_prob:
-                # TRANSACTION PATTERN: Attempt guided start with rollback on failure
+        if self._reference_layout and self._should_offer_guided_start():
+            if self.np_random.random() < self._guided_start_probability():
                 guided_result = self._try_guided_start(obs, info)
                 if guided_result is not None:
                     obs, info = guided_result
+                    self._record_guided_episode_use()
         
         return obs, info
     
@@ -402,7 +699,6 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
         x: int,
         y: int,
         existing_buildings: List[Any],
-        rotation_deg: Optional[float] = None,
     ) -> tuple:
         """
         Check if a building placement is valid against a hypothetical list of buildings.
@@ -413,19 +709,17 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
         Args:
             x: Proposed building center X coordinate
             y: Proposed building center Y coordinate
-            existing_buildings: List of (x, y) or (x, y, rotation_deg) tuples
-            rotation_deg: Proposed rotation angle in degrees (optional)
+            existing_buildings: List of `(x, y)` tuples
         
         Returns:
             (is_valid, failure_reason) tuple
         """
-        rotation_value = self.rotation_default_deg if rotation_deg is None else rotation_deg
-        normalized_buildings = self._normalize_buildings_with_rotation(existing_buildings)
+        normalized_buildings = self._normalize_buildings(existing_buildings)
         
         original_buildings = self.buildings
-        self.buildings = normalized_buildings
+        self.buildings = [(x, y, 0.0) for x, y in normalized_buildings]
         try:
-            return self._check_placement_validity(x, y, rotation_value)
+            return self._check_placement_validity(x, y, 0.0)
         finally:
             self.buildings = original_buildings
     
@@ -470,12 +764,7 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
             # =====================================================================
             # STEP 2: ATTEMPT GUIDED START MODIFICATIONS
             # =====================================================================
-            n_ref = len(self._reference_layout)
-            low = max(1, n_ref // 3)
-            # BUG FIX: Ensure high > low to prevent ValueError in np.random.integers
-            high = max(low + 1, int(n_ref * 0.7) + 1)
-            n_start = self.np_random.integers(low, high)
-            start_positions = self._reference_layout[:n_start]
+            start_positions = self._select_guided_start_positions()
             
             # Collect geometrically valid positions using side-effect-free validation
             # This does NOT modify self.buildings during the validation phase
@@ -483,14 +772,11 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
             temp_buildings = []  # Track buildings for validity checks
             for pos in start_positions:
                 x, y = int(pos[0]), int(pos[1])
-                rotation = float(pos[2]) if len(pos) >= 3 else float(self.rotation_default_deg)
                 # Check geometric validity against temp_buildings (no state modification)
-                is_valid, _ = self._check_placement_validity_against(
-                    x, y, temp_buildings, rotation_deg=rotation
-                )
+                is_valid, _ = self._check_placement_validity_against(x, y, temp_buildings)
                 if is_valid:
-                    valid_positions.append((x, y, rotation))
-                    temp_buildings.append((x, y, rotation))
+                    valid_positions.append((x, y))
+                    temp_buildings.append((x, y))
             
             if not valid_positions:
                 # No valid positions - rollback
@@ -498,7 +784,7 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
                 return None
             
             # Place all buildings and update grids
-            self.buildings = list(valid_positions)
+            self.buildings = [(x, y, 0.0) for x, y in valid_positions]
             self._guided_start_positions = set(valid_positions)
             self._update_grids_for_buildings(valid_positions)
             
@@ -521,7 +807,6 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
                         )
                     except Exception as e:
                         # Simulation failed - restore state and abort guided start
-                        import sys
                         print(f"Warning: Simulation failed in guided start: {e}", file=sys.stderr)
                         # Clean GPU memory BEFORE restoring state to prevent memory leaks
                         self._cleanup_gpu_memory()
@@ -540,7 +825,7 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
                     valid_buildings = self._validate_layout_sunlight_batch(self.buildings)
                     if len(valid_buildings) != len(self.buildings):
                         # Some buildings failed validation - use only valid ones
-                        self.buildings = valid_buildings
+                        self.buildings = [(x, y, 0.0) for x, y in valid_buildings]
                         self._guided_start_positions = set(valid_buildings)
                         
                         # Recompute everything for the reduced layout
@@ -558,7 +843,6 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
                             )
                 except Exception as e:
                     # Validation failed - restore state and abort guided start
-                    import sys
                     print(f"Warning: Sunlight validation failed in guided start: {e}", file=sys.stderr)
                     # Clean GPU memory BEFORE restoring state to prevent memory leaks
                     self._cleanup_gpu_memory()
@@ -579,7 +863,11 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
             # Update action mask
             self.valid_mask = self._compute_valid_mask()
             geometric_mask = self._compute_geometric_mask_1d()
-            self.action_mask_1d = geometric_mask & self.sunlight_feasibility_mask
+            self.action_mask_1d = (
+                geometric_mask
+                & self.sunlight_feasibility_mask
+                & self.rotation_allowed_mask
+            )
             
             current_valid_count = int(np.sum(self.action_mask_1d))
             self._previous_valid_count = current_valid_count
@@ -598,7 +886,6 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
             
             # STATE CONSISTENCY CHECK (non-fatal, with auto-correction)
             if len(self.buildings) != self._episode_buildings:
-                import sys
                 sys.stderr.write(
                     f"  Warning: State inconsistency detected in guided exploration: "
                     f"buildings={len(self.buildings)}, _episode_buildings={self._episode_buildings}. "
@@ -616,7 +903,6 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
             # These are expected errors that can occur during guided exploration
             # (e.g., invalid positions, missing data, etc.)
             # =====================================================================
-            import sys
             print(f"  Info: Guided exploration skipped ({type(e).__name__}: {e})", 
                   file=sys.stderr)
             # Clean GPU memory BEFORE restoring state to prevent memory leaks
@@ -628,8 +914,6 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
             # STEP 4b: ROLLBACK ON UNEXPECTED BUT RECOVERABLE FAILURES
             # These are unexpected errors that we log more prominently
             # =====================================================================
-            import sys
-            import traceback
             print(f"  Warning: Guided exploration failed unexpectedly ({type(e).__name__}: {e})", 
                   file=sys.stderr)
             print(f"  Stack trace: {traceback.format_exc()}", file=sys.stderr)
@@ -647,7 +931,6 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
         from failed simulations are properly freed.
         """
         try:
-            import torch
             if torch.cuda.is_available():
                 # Clear any cached tensors
                 torch.cuda.empty_cache()
@@ -687,9 +970,9 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
     
     def _update_grids_for_buildings(self, buildings):
         """Update occupancy and height grids for given buildings."""
-        normalized = self._normalize_buildings_with_rotation(buildings)
-        for x, y, rotation in normalized:
-            self._apply_building_to_grids(x, y, rotation, occupied=True)
+        normalized = self._normalize_buildings(buildings)
+        for x, y in normalized:
+            self._apply_building_to_grids(x, y, 0.0, occupied=True)
     
     def _validate_layout_sunlight_batch(self, buildings):
         """
@@ -717,24 +1000,20 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
         # Check each building's sunlight using the batch result
         valid_buildings = []
         for idx, building in enumerate(buildings):
-            if len(building) >= 3:
-                x, y, rotation = building[0], building[1], building[2]
-            else:
-                x, y = building[0], building[1]
-                rotation = self.rotation_default_deg
+            x, y = building[0], building[1]
             edge_daylight = southern_edge_daylight.get(idx, [])
             if edge_daylight:
                 min_daylight = min(edge_daylight)
                 if min_daylight >= self.min_daylight:
-                    valid_buildings.append((x, y, rotation))
+                    valid_buildings.append((x, y))
             else:
                 # No data - need to check individually (fallback)
-                test_buildings = valid_buildings + [(x, y, rotation)]
+                test_buildings = valid_buildings + [(x, y)]
                 is_ok, _ = self.simulator.check_sunlight_requirement(
                     test_buildings, min_daylight=self.min_daylight, building_index=len(valid_buildings)
                 )
                 if is_ok:
-                    valid_buildings.append((x, y, rotation))
+                    valid_buildings.append((x, y))
         
         return valid_buildings
     
@@ -755,11 +1034,20 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
         self._episode_buildings = len(self.buildings)
         return obs, reward, terminated, truncated, info
     
-    def apply_batched_simulation_result(self, sunlight_grid):
+    def apply_batched_simulation_result(
+        self,
+        sunlight_grid,
+        precomputed_mask=None,
+        defer_mask_recompute: bool = False,
+    ):
         """
         Apply batched simulation result from BatchedSunlightVecEnv.
         """
-        super().apply_batched_simulation_result(sunlight_grid)
+        super().apply_batched_simulation_result(
+            sunlight_grid,
+            precomputed_mask=precomputed_mask,
+            defer_mask_recompute=defer_mask_recompute,
+        )
     
     def finalize_step(self):
         """
@@ -775,17 +1063,18 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
         if info.get('placement_valid', False) and len(self.buildings) > 0:
             bx, by = self.buildings[-1][:2]
             quadrant = self._get_quadrant(bx, by)
-            
+
             usage = self._local_quadrant_ema[quadrant]
             exploration_bonus = EpisodeMonitorEnv.exploration_bonus_scale * (0.25 - usage) * 4
             exploration_bonus = max(0, exploration_bonus)
             reward += exploration_bonus
             info['exploration_bonus'] = exploration_bonus
-            
-            if self._synced_curriculum_target >= self._synced_best_buildings - 1:
+
+            if self._should_apply_similarity_bonus(len(self.buildings)):
                 similarity_bonus = self._compute_reference_similarity_bonus(bx, by)
                 reward += similarity_bonus
                 info['similarity_bonus'] = similarity_bonus
+                self._record_similarity_guidance_use(similarity_bonus)
         
         # Add curriculum-based terminal reward adjustment
         if terminated:
@@ -793,19 +1082,12 @@ class EpisodeMonitorEnv(BuildingLayoutEnv):
             target = self._synced_curriculum_target
             best = self._synced_best_buildings
             
-            if num_buildings > target:
-                excess = num_buildings - target
-                bonus = 10.0 * excess
-                reward += bonus
-                info['curriculum_bonus'] = bonus
-            elif num_buildings == target:
-                reward += 2.0
-                info['curriculum_bonus'] = 2.0
-            else:
-                shortfall = target - num_buildings
-                penalty = -1.0 * shortfall
-                reward += penalty
-                info['curriculum_bonus'] = penalty
+            curriculum_bonus = self._compute_curriculum_terminal_adjustment(
+                num_buildings=num_buildings,
+                target=target,
+            )
+            reward += curriculum_bonus
+            info['curriculum_bonus'] = curriculum_bonus
             
             valid_remaining = info.get('valid_actions_remaining', 0)
             if valid_remaining > 0 and num_buildings >= target - 1:
@@ -922,9 +1204,18 @@ class Phase2MonitorEnv(BuildingLayoutEnv):
         obs, reward, terminated, truncated, info = super().step_deferred(action)
         return obs, reward, terminated, truncated, info
     
-    def apply_batched_simulation_result(self, sunlight_grid):
+    def apply_batched_simulation_result(
+        self,
+        sunlight_grid,
+        precomputed_mask=None,
+        defer_mask_recompute: bool = False,
+    ):
         """Apply batched simulation result from BatchedSunlightVecEnv."""
-        super().apply_batched_simulation_result(sunlight_grid)
+        super().apply_batched_simulation_result(
+            sunlight_grid,
+            precomputed_mask=precomputed_mask,
+            defer_mask_recompute=defer_mask_recompute,
+        )
     
     def finalize_step(self):
         """Finalize step after batched simulation - adds Phase2-specific tracking."""
@@ -973,7 +1264,6 @@ class Phase2MonitorEnv(BuildingLayoutEnv):
         # with a fixed building count, not on discovering new building counts
         # Log if called with non-empty layout to help debug potential misuse
         if layout and len(layout) > 0:
-            import sys
             print(f"  [Phase2] Note: Ignoring reference layout with {len(layout)} buildings "
                   f"(Phase 2 focuses on quality, not discovery)", file=sys.stderr)
     

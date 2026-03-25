@@ -1,0 +1,22 @@
+# Mask Scene 05: L-shaped boundary with steep diagonal
+# =============================================================================
+# Top-right region excluded with a steep diagonal from (150, 0) to (200, 100).
+# The excluded corner is larger, leaving a narrower top portion.
+# =============================================================================
+
+name: "mask_scene_05"
+description: "L-shaped boundary with steep diagonal — large top-right exclusion"
+
+site:
+  width: 400
+  height: 400
+
+boundary:
+  - [0, 0]
+  - [150, 0]
+  - [200, 100]
+  - [400, 100]
+  - [400, 400]
+  - [0, 400]
+
+obstacles: []

@@ -3,7 +3,9 @@ Visualization Utilities
 
 Functions for visualizing building layouts, sunlight maps, and training progress.
 """
+import json
 import os
+import time
 from typing import List, Tuple, Optional, Dict, Any, Union
 
 import numpy as np
@@ -25,6 +27,35 @@ DEFAULT_SITE_WIDTH = 200   # Site width in meters
 DEFAULT_SITE_HEIGHT = 200  # Site height in meters
 # =============================================================================
 
+# region agent log helpers
+DEBUG_LOG_PATH = "/mnt/project_modelware_roce/zhaojian/lizikang/Building_sunlight/building_sunlight/.cursor/debug-ede02f.log"
+DEBUG_SESSION_ID = "ede02f"
+
+
+def _append_debug_log(
+    run_id: str,
+    hypothesis_id: str,
+    location: str,
+    message: str,
+    data: Dict[str, Any],
+) -> None:
+    """Append a single NDJSON debug entry for this investigation."""
+    payload = {
+        "sessionId": DEBUG_SESSION_ID,
+        "runId": run_id,
+        "hypothesisId": hypothesis_id,
+        "location": location,
+        "message": message,
+        "data": data,
+        "timestamp": int(time.time() * 1000),
+    }
+    try:
+        with open(DEBUG_LOG_PATH, "a", encoding="utf-8") as debug_file:
+            debug_file.write(json.dumps(payload, default=str) + "\n")
+    except Exception:
+        pass
+# endregion
+
 
 def _parse_building(
     building: Union[Tuple[int, int], Tuple[int, int, float]]
@@ -35,6 +66,13 @@ def _parse_building(
         return int(x), int(y), float(rotation)
     x, y = building[0], building[1]
     return int(x), int(y), 0.0
+
+
+def _serialize_layout_for_summary(
+    buildings: List[Union[Tuple[int, int], Tuple[int, int, float]]],
+) -> List[Tuple[int, int]]:
+    """Normalize layout entries to position-only tuples for new summaries."""
+    return [(int(building[0]), int(building[1])) for building in buildings]
 
 
 def _get_rotated_corners(x: float, y: float, rotation_deg: float) -> np.ndarray:
@@ -309,8 +347,14 @@ def visualize_episode(
     ax1.add_patch(site_rect)
     
     # Valid region
+    valid_x_min = BUILDING_WIDTH // 2
+    valid_y_min = (BUILDING_DEPTH + 1) // 2
+    valid_x_max = site_width - valid_x_min
+    valid_y_max = site_height - valid_y_min
     valid_rect = Rectangle(
-        (15, 8), 170, 184,
+        (valid_x_min, valid_y_min),
+        valid_x_max - valid_x_min + 1,
+        valid_y_max - valid_y_min + 1,
         linewidth=1, edgecolor='green', facecolor='lightgreen',
         alpha=0.2, linestyle='--'
     )
@@ -975,6 +1019,25 @@ def generate_final_layouts(
     
     # Load model
     model = MaskablePPO.load(model_path)
+    best_update_debug_logs = 0
+    
+    # region agent log
+    _append_debug_log(
+        run_id="pre-fix",
+        hypothesis_id="H4",
+        location="utils/visualize.py:generate_final_layouts:model_loaded",
+        message="final layout generation started",
+        data={
+            "model_path": str(model_path),
+            "output_dir": str(output_dir),
+            "n_layouts": int(n_layouts),
+            "max_buildings": int(max_buildings) if max_buildings is not None else None,
+            "use_mock": bool(use_mock),
+            "scene_path": str(scene_path) if scene_path is not None else None,
+            "model_class": type(model).__name__,
+        },
+    )
+    # endregion
     
     def mask_fn(env):
         return env.get_action_mask()
@@ -1036,6 +1099,23 @@ def generate_final_layouts(
         buildings = list(env.unwrapped.buildings)
         quality, details = env.unwrapped.compute_layout_quality()
         
+        if ep == 0:
+            # region agent log
+            _append_debug_log(
+                run_id="pre-fix",
+                hypothesis_id="H1",
+                location="utils/visualize.py:generate_final_layouts:first_episode_layout",
+                message="first generated layout sample",
+                data={
+                    "episode": int(ep + 1),
+                    "num_buildings": int(len(buildings)),
+                    "sample_building": repr(buildings[0]) if buildings else None,
+                    "sample_type": type(buildings[0]).__name__ if buildings else None,
+                    "sample_arity": int(len(buildings[0])) if buildings else None,
+                },
+            )
+            # endregion
+        
         # Get sunlight grid for visualization using proper simulator method
         # Pass obstacles so their shadows are included in the sunlight heatmap
         sunlight_grid = None
@@ -1068,6 +1148,23 @@ def generate_final_layouts(
             best_layout = buildings
             best_details = details
             best_sunlight_grid = sunlight_grid
+            if best_update_debug_logs < 2:
+                # region agent log
+                _append_debug_log(
+                    run_id="pre-fix",
+                    hypothesis_id="H2",
+                    location="utils/visualize.py:generate_final_layouts:best_layout_updated",
+                    message="best layout updated from environment buildings",
+                    data={
+                        "episode": int(ep + 1),
+                        "quality": float(quality),
+                        "best_layout_size": int(len(best_layout)),
+                        "sample_building": repr(best_layout[0]) if best_layout else None,
+                        "sample_arity": int(len(best_layout[0])) if best_layout else None,
+                    },
+                )
+                # endregion
+                best_update_debug_logs += 1
         
         # Save visualization with sunlight heatmap
         save_path = os.path.join(output_dir, f'layout_{ep + 1:02d}.png')
@@ -1124,7 +1221,21 @@ def generate_final_layouts(
             return tuple(convert_to_native(v) for v in obj)
         return obj
     
-    best_layout_native = [(int(x), int(y)) for x, y in best_layout]
+    # region agent log
+    _append_debug_log(
+        run_id="pre-fix",
+        hypothesis_id="H3",
+        location="utils/visualize.py:generate_final_layouts:before_best_layout_native",
+        message="serializing best layout summary",
+        data={
+            "best_layout_size": int(len(best_layout)),
+            "sample_buildings": [repr(building) for building in best_layout[:3]],
+            "sample_arities": [int(len(building)) for building in best_layout[:3]],
+            "best_quality": float(best_quality),
+        },
+    )
+    # endregion
+    best_layout_native = _serialize_layout_for_summary(best_layout)
     best_details_native = convert_to_native(best_details)
     all_results_native = convert_to_native(all_results)
     
@@ -1140,7 +1251,6 @@ def generate_final_layouts(
     }
     
     # Save summary JSON
-    import json
     summary_path = os.path.join(output_dir, 'layouts_summary.json')
     with open(summary_path, 'w') as f:
         json.dump(summary, f, indent=2)

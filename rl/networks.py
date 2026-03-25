@@ -1,14 +1,42 @@
 """
-Custom Neural Network Architectures for Building Layout RL
+Custom neural network architectures for Building Layout RL.
 
-Provides CNN feature extractors designed for the spatial nature of
-the building layout problem.
+Provides feature extractors that primarily reason over the spatial layout map
+and optionally fuse small frontier-aware scalar context vectors.
 """
+from typing import Dict, Type, Union
+
+import numpy as np
 import torch
 import torch.nn as nn
 from gymnasium import spaces
 from stable_baselines3.common.torch_layers import BaseFeaturesExtractor
-from typing import Dict, Type, Union
+
+
+def _extract_obs_spaces(
+    observation_space: Union[spaces.Box, spaces.Dict],
+) -> tuple[spaces.Box, Union[spaces.Box, None]]:
+    """Return the spatial subspace and optional scalar subspace."""
+    if isinstance(observation_space, spaces.Dict):
+        spatial_space = observation_space.spaces["spatial"]
+        scalar_space = observation_space.spaces.get("scalars")
+        if not isinstance(spatial_space, spaces.Box):
+            raise TypeError("Expected 'spatial' entry in Dict observation space to be Box")
+        if scalar_space is not None and not isinstance(scalar_space, spaces.Box):
+            raise TypeError("Expected 'scalars' entry in Dict observation space to be Box")
+        return spatial_space, scalar_space
+    if isinstance(observation_space, spaces.Box):
+        return observation_space, None
+    raise TypeError(f"Unsupported observation space type: {type(observation_space)!r}")
+
+
+def _split_observation_tensor(
+    observations: Union[torch.Tensor, Dict[str, torch.Tensor]],
+) -> tuple[torch.Tensor, Union[torch.Tensor, None]]:
+    """Return the spatial tensor and optional scalar tensor from a batch."""
+    if isinstance(observations, dict):
+        return observations["spatial"], observations.get("scalars")
+    return observations, None
 
 
 class CustomCNN(BaseFeaturesExtractor):
@@ -27,7 +55,7 @@ class CustomCNN(BaseFeaturesExtractor):
     
     def __init__(
         self,
-        observation_space: spaces.Box,
+        observation_space: Union[spaces.Box, spaces.Dict],
         features_dim: int = 256,
     ):
         """
@@ -38,9 +66,10 @@ class CustomCNN(BaseFeaturesExtractor):
             features_dim: Number of features extracted by the CNN
         """
         super().__init__(observation_space, features_dim)
-        
-        # Get input shape: (C, H, W) = (4, 200, 200)
-        n_input_channels = observation_space.shape[0]
+        spatial_space, scalar_space = _extract_obs_spaces(observation_space)
+        n_input_channels = spatial_space.shape[0]
+        self.has_scalar_branch = scalar_space is not None
+        self.scalar_features_dim = 0
         
         # CNN architecture with progressive downsampling
         # Input: (batch, 4, 200, 200)
@@ -78,19 +107,31 @@ class CustomCNN(BaseFeaturesExtractor):
         
         # Compute shape by doing one forward pass
         with torch.no_grad():
-            sample = torch.zeros(1, *observation_space.shape)
+            sample = torch.zeros(1, *spatial_space.shape)
             n_flatten = self.cnn(sample).shape[1]
+
+        linear_input_dim = n_flatten
+        if scalar_space is not None:
+            scalar_dim = int(np.prod(scalar_space.shape))
+            self.scalar_features_dim = max(scalar_dim, features_dim // 4)
+            self.scalar_net = nn.Sequential(
+                nn.Linear(scalar_dim, self.scalar_features_dim),
+                nn.ReLU(),
+            )
+            linear_input_dim += self.scalar_features_dim
+        else:
+            self.scalar_net = None
         
         # Linear layer to get desired feature dimension
         self.linear = nn.Sequential(
-            nn.Linear(n_flatten, 512),
+            nn.Linear(linear_input_dim, 512),
             nn.ReLU(),
             nn.Dropout(0.1),
             nn.Linear(512, features_dim),
             nn.ReLU(),
         )
     
-    def forward(self, observations: torch.Tensor) -> torch.Tensor:
+    def forward(self, observations: Union[torch.Tensor, Dict[str, torch.Tensor]]) -> torch.Tensor:
         """
         Forward pass through the feature extractor.
         
@@ -100,7 +141,12 @@ class CustomCNN(BaseFeaturesExtractor):
         Returns:
             Feature tensor of shape (batch, features_dim)
         """
-        return self.linear(self.cnn(observations))
+        spatial_obs, scalar_obs = _split_observation_tensor(observations)
+        cnn_features = self.cnn(spatial_obs)
+        if self.scalar_net is not None and scalar_obs is not None:
+            scalar_features = self.scalar_net(scalar_obs)
+            cnn_features = torch.cat([cnn_features, scalar_features], dim=1)
+        return self.linear(cnn_features)
 
 
 class LightweightCNN(BaseFeaturesExtractor):
@@ -113,7 +159,7 @@ class LightweightCNN(BaseFeaturesExtractor):
     
     def __init__(
         self,
-        observation_space: spaces.Box,
+        observation_space: Union[spaces.Box, spaces.Dict],
         features_dim: int = 128,
     ):
         """
@@ -124,8 +170,8 @@ class LightweightCNN(BaseFeaturesExtractor):
             features_dim: Number of features extracted by the CNN
         """
         super().__init__(observation_space, features_dim)
-        
-        n_input_channels = observation_space.shape[0]
+        spatial_space, scalar_space = _extract_obs_spaces(observation_space)
+        n_input_channels = spatial_space.shape[0]
         
         # Simpler CNN with aggressive downsampling
         self.cnn = nn.Sequential(
@@ -146,17 +192,33 @@ class LightweightCNN(BaseFeaturesExtractor):
         
         # Compute flatten size
         with torch.no_grad():
-            sample = torch.zeros(1, *observation_space.shape)
+            sample = torch.zeros(1, *spatial_space.shape)
             n_flatten = self.cnn(sample).shape[1]
-        
+
+        linear_input_dim = n_flatten
+        if scalar_space is not None:
+            scalar_dim = int(np.prod(scalar_space.shape))
+            scalar_features_dim = max(scalar_dim, features_dim // 4)
+            self.scalar_net = nn.Sequential(
+                nn.Linear(scalar_dim, scalar_features_dim),
+                nn.ReLU(),
+            )
+            linear_input_dim += scalar_features_dim
+        else:
+            self.scalar_net = None
+
         self.linear = nn.Sequential(
-            nn.Linear(n_flatten, features_dim),
+            nn.Linear(linear_input_dim, features_dim),
             nn.ReLU(),
         )
     
-    def forward(self, observations: torch.Tensor) -> torch.Tensor:
+    def forward(self, observations: Union[torch.Tensor, Dict[str, torch.Tensor]]) -> torch.Tensor:
         """Forward pass through the feature extractor."""
-        return self.linear(self.cnn(observations))
+        spatial_obs, scalar_obs = _split_observation_tensor(observations)
+        features = self.cnn(spatial_obs)
+        if self.scalar_net is not None and scalar_obs is not None:
+            features = torch.cat([features, self.scalar_net(scalar_obs)], dim=1)
+        return self.linear(features)
 
 
 class ResidualBlock(nn.Module):
@@ -188,7 +250,7 @@ class DeepCNN(BaseFeaturesExtractor):
     
     def __init__(
         self,
-        observation_space: spaces.Box,
+        observation_space: Union[spaces.Box, spaces.Dict],
         features_dim: int = 256,
     ):
         """
@@ -199,8 +261,8 @@ class DeepCNN(BaseFeaturesExtractor):
             features_dim: Number of features extracted by the CNN
         """
         super().__init__(observation_space, features_dim)
-        
-        n_input_channels = observation_space.shape[0]
+        spatial_space, scalar_space = _extract_obs_spaces(observation_space)
+        n_input_channels = spatial_space.shape[0]
         
         # Initial convolution
         self.initial = nn.Sequential(
@@ -220,11 +282,23 @@ class DeepCNN(BaseFeaturesExtractor):
         
         # Compute output size
         with torch.no_grad():
-            sample = torch.zeros(1, *observation_space.shape)
+            sample = torch.zeros(1, *spatial_space.shape)
             n_flatten = self._forward_cnn(sample).shape[1]
-        
+
+        linear_input_dim = n_flatten
+        if scalar_space is not None:
+            scalar_dim = int(np.prod(scalar_space.shape))
+            scalar_features_dim = max(scalar_dim, features_dim // 4)
+            self.scalar_net = nn.Sequential(
+                nn.Linear(scalar_dim, scalar_features_dim),
+                nn.ReLU(),
+            )
+            linear_input_dim += scalar_features_dim
+        else:
+            self.scalar_net = None
+
         self.fc = nn.Sequential(
-            nn.Linear(n_flatten, features_dim),
+            nn.Linear(linear_input_dim, features_dim),
             nn.ReLU(),
         )
     
@@ -252,9 +326,12 @@ class DeepCNN(BaseFeaturesExtractor):
         x = self.flatten(x)
         return x
     
-    def forward(self, observations: torch.Tensor) -> torch.Tensor:
+    def forward(self, observations: Union[torch.Tensor, Dict[str, torch.Tensor]]) -> torch.Tensor:
         """Forward pass through the feature extractor."""
-        x = self._forward_cnn(observations)
+        spatial_obs, scalar_obs = _split_observation_tensor(observations)
+        x = self._forward_cnn(spatial_obs)
+        if self.scalar_net is not None and scalar_obs is not None:
+            x = torch.cat([x, self.scalar_net(scalar_obs)], dim=1)
         return self.fc(x)
 
 

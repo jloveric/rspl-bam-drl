@@ -27,12 +27,8 @@ def save_layout(
     """
     serialized_buildings = []
     for building in buildings:
-        if len(building) >= 3:
-            x, y, rotation = building[0], building[1], building[2]
-            serialized_buildings.append({'x': int(x), 'y': int(y), 'rotation': float(rotation)})
-        else:
-            x, y = building[0], building[1]
-            serialized_buildings.append({'x': int(x), 'y': int(y)})
+        x, y = building[0], building[1]
+        serialized_buildings.append({'x': int(x), 'y': int(y)})
     
     data = {
         'buildings': serialized_buildings,
@@ -311,12 +307,8 @@ class LayoutDatabase:
         
         serialized_buildings = []
         for building in buildings:
-            if len(building) >= 3:
-                x, y, rotation = building[0], building[1], building[2]
-                serialized_buildings.append({'x': int(x), 'y': int(y), 'rotation': float(rotation)})
-            else:
-                x, y = building[0], building[1]
-                serialized_buildings.append({'x': int(x), 'y': int(y)})
+            x, y = building[0], building[1]
+            serialized_buildings.append({'x': int(x), 'y': int(y)})
         
         entry = {
             'id': layout_id,

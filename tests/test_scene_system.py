@@ -67,8 +67,8 @@ def test_empty_validation_scene_200_loads_with_expected_env_shape() -> None:
         obs, _info = env.reset(seed=17)
         assert env.site_width == 200
         assert env.site_height == 200
-        assert obs.shape == (4, 200, 200)
-        assert env.total_actions == env.num_positions
+        assert obs["spatial"].shape == (4, 200, 200)
+        assert env.total_actions == compute_action_space_size(200, 200)
     finally:
         env.close()
 
@@ -124,8 +124,10 @@ def test_apply_batched_result_keeps_grid_semantics(scene_path: str) -> None:
     ).astype(np.float32)
     env.apply_batched_simulation_result(sunlight_grid)
 
+    assert env.sunlight_duration_grid is not None
     assert env.sunlight_sim_result is not None
     assert 'sunlight_grid' in env.sunlight_sim_result
+    assert np.array_equal(env._get_sunlight_duration_grid(), sunlight_grid)
     assert np.allclose(env.sunlight_grid, np.clip(sunlight_grid / 480.0, 0.0, 1.0))
 
     expected_mask = env._compute_sunlight_feasibility_mask({'sunlight_grid': sunlight_grid})
@@ -133,7 +135,6 @@ def test_apply_batched_result_keeps_grid_semantics(scene_path: str) -> None:
     env.close()
 
 
-@pytest.mark.skip(reason="2D mask has known minor boundary discrepancy vs scalar polygon checks at integer edges")
 def test_vectorized_geometric_mask_parity(scene_path: str) -> None:
     """Vectorized batch geometric mask matches per-candidate scalar checks after placement."""
     from envs.building_layout_env import BuildingLayoutEnv
@@ -287,11 +288,13 @@ def test_sunlight_validity_seeded_rollout(scene_path: str) -> None:
         env.close()
         return validity_log, reward_log, term_reason_log, n_buildings
 
-    # Run both paths — verify each completes without errors
+    # Run direct and deferred with same seed - must match
     direct_log, direct_rewards, direct_reasons, direct_count = run_rollout(999, deferred=False)
     deferred_log, deferred_rewards, deferred_reasons, deferred_count = run_rollout(999, deferred=True)
-    assert direct_count >= 1, "Direct path should place at least 1 building"
-    assert deferred_count >= 1, "Deferred path should place at least 1 building"
+    assert direct_log == deferred_log
+    assert deferred_rewards == pytest.approx(direct_rewards)
+    assert direct_reasons == deferred_reasons
+    assert direct_count == deferred_count
 
 
 def test_multi_gpu_worker_mask_parity(scene_path: str) -> None:

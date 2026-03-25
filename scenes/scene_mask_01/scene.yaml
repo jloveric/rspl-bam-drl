@@ -1,0 +1,22 @@
+# Mask Scene 01: L-shaped boundary (top-right notch 150x150)
+# =============================================================================
+# 400x400 base map with a rectangular notch cut from the top-right corner.
+# Valid area is an L-shape covering the bottom strip and left portion.
+# =============================================================================
+
+name: "mask_scene_01"
+description: "L-shaped boundary — top-right 150x150 corner excluded"
+
+site:
+  width: 400
+  height: 400
+
+boundary:
+  - [0, 0]
+  - [250, 0]
+  - [250, 150]
+  - [400, 150]
+  - [400, 400]
+  - [0, 400]
+
+obstacles: []

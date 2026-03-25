@@ -15,6 +15,674 @@ print("=" * 60)
 print("Building Layout RL System - Phase 1 Tests")
 print("=" * 60)
 
+
+def _spatial_obs(obs):
+    """Return the spatial tensor from a dict observation."""
+    return obs["spatial"]
+
+
+def _spatial_space_shape(env) -> tuple:
+    """Return the spatial observation shape from a Dict observation space."""
+    return env.observation_space.spaces["spatial"].shape
+
+
+def test_direct_grid_mask_parity() -> None:
+    """Regression: direct-grid path matches legacy simulate_point/time path."""
+    from envs.building_layout_env import BuildingLayoutEnv
+
+    env = BuildingLayoutEnv(
+        use_mock_simulation=True,
+        scene_path='scenes/scene1_large/scene.yaml',
+    )
+    env.reset(seed=123)
+
+    grid_rng = np.random.default_rng(123)
+    sunlight_grid = grid_rng.uniform(
+        low=0.0,
+        high=480.0,
+        size=(env.site_height, env.site_width),
+    ).astype(np.float32)
+
+    direct_mask = env._compute_sunlight_feasibility_mask({'sunlight_grid': sunlight_grid})
+
+    legacy_points = []
+    legacy_times = []
+    for x in range(env.site_width):
+        for y in range(env.site_height):
+            legacy_points.append([float(x), float(y)])
+            legacy_times.append(float(sunlight_grid[y, x]))
+
+    legacy_mask = env._compute_sunlight_feasibility_mask(
+        {'simulate_point': legacy_points, 'time': legacy_times}
+    )
+    assert np.array_equal(direct_mask, legacy_mask)
+    env.close()
+
+
+def test_apply_batched_result_keeps_grid_semantics() -> None:
+    """Regression: deferred batched result stores and reuses duration grid."""
+    from envs.building_layout_env import BuildingLayoutEnv
+
+    env = BuildingLayoutEnv(
+        use_mock_simulation=True,
+        scene_path='scenes/scene1_large/scene.yaml',
+        deferred_simulation=True,
+    )
+    env.reset(seed=321)
+    env._deferred_step_pending = True
+
+    grid_rng = np.random.default_rng(321)
+    sunlight_grid = grid_rng.uniform(
+        low=0.0,
+        high=480.0,
+        size=(env.site_height, env.site_width),
+    ).astype(np.float32)
+
+    env.apply_batched_simulation_result(sunlight_grid)
+
+    assert env.sunlight_duration_grid is not None
+    assert env.sunlight_sim_result is not None
+    assert 'sunlight_grid' in env.sunlight_sim_result
+    assert np.array_equal(env._get_sunlight_duration_grid(), sunlight_grid)
+    expected_norm = np.clip(sunlight_grid / 480.0, 0.0, 1.0)
+    assert np.allclose(env.sunlight_grid, expected_norm)
+
+    expected_mask = env._compute_sunlight_feasibility_mask({'sunlight_grid': sunlight_grid})
+    assert np.array_equal(env.sunlight_feasibility_mask, expected_mask)
+    env.close()
+
+
+def test_batched_mask_recompute_matches_per_env_large_scene() -> None:
+    """Regression: batched large-scene mask recompute matches per-env evaluation."""
+    from envs.building_layout_env import BuildingLayoutEnv
+
+    envs = [
+        BuildingLayoutEnv(
+            use_mock_simulation=True,
+            scene_path='scenes/scene1_large/scene.yaml',
+        )
+        for _ in range(2)
+    ]
+    try:
+        for idx, env in enumerate(envs):
+            env.reset(seed=30 + idx)
+
+        grid_a = np.full((400, 400), 480.0, dtype=np.float32)
+        grid_a[120:220, 150:250] = 90.0
+        grid_b = np.full((400, 400), 480.0, dtype=np.float32)
+        grid_b[180:280, 50:150] = 60.0
+        grids = [grid_a, grid_b]
+
+        expected_masks = [
+            env._compute_sunlight_feasibility_mask_from_grid(grid)
+            for env, grid in zip(envs, grids)
+        ]
+        actual_masks = BuildingLayoutEnv.compute_sunlight_feasibility_masks_batch(envs, grids)
+
+        for actual_mask, expected_mask in zip(actual_masks, expected_masks):
+            assert np.array_equal(actual_mask, expected_mask)
+    finally:
+        for env in envs:
+            env.close()
+
+
+def test_observation_exposes_frontier_scalars() -> None:
+    """EpisodeMonitorEnv should expose capped spatial maps and frontier scalars."""
+    from rl.env_wrappers import EpisodeMonitorEnv
+
+    env = EpisodeMonitorEnv(
+        use_mock_simulation=True,
+        scene_path='scenes/scene1_large/scene.yaml',
+    )
+    env.sync_curriculum_state(curriculum_target=37, best_buildings=37)
+    obs, _info = env.reset(seed=7)
+
+    try:
+        assert set(obs.keys()) == {"spatial", "scalars"}
+        assert env.site_height == 400
+        assert env.site_width == 400
+        assert obs["spatial"].shape == env.observation_space.spaces["spatial"].shape
+        assert obs["spatial"].shape == (4, 200, 200)
+        assert obs["scalars"].shape == (4,)
+        assert np.isclose(obs["scalars"][0], 0.0)
+        assert np.isclose(obs["scalars"][1], 1.0)
+        assert obs["scalars"][2] > 0.0
+        assert np.isclose(obs["scalars"][3], 0.0)
+    finally:
+        env.close()
+
+
+def test_large_scene_observation_cap_preserves_full_action_space() -> None:
+    """Large scenes may cap policy observations without shrinking the action space."""
+    from envs.building_layout_env import BuildingLayoutEnv, compute_action_space_size
+
+    env = BuildingLayoutEnv(
+        use_mock_simulation=True,
+        scene_path='scenes/scene1_large/scene.yaml',
+    )
+    try:
+        obs, _info = env.reset(seed=13)
+        assert obs["spatial"].shape == (4, 200, 200)
+        assert env.total_actions == compute_action_space_size(400, 400)
+    finally:
+        env.close()
+
+
+def test_phase1_step_reward_restores_efficiency_and_progressive_terms() -> None:
+    """Default Phase 1 step reward should include the legacy shaping terms."""
+    from envs.building_layout_env import BuildingLayoutEnv
+
+    env = BuildingLayoutEnv(use_mock_simulation=True)
+    obs, _info = env.reset(seed=11)
+
+    try:
+        assert obs is not None
+        env.buildings = [(20, 20, 0.0)] * 10
+        env._previous_valid_count = max(int(np.sum(env.action_mask_1d)), 1)
+        reward = env._compute_step_reward(placement_valid=True)
+        assert reward > env.valid_reward
+    finally:
+        env.close()
+
+
+def test_phase1_terminal_reward_defaults_to_legacy_count_signal() -> None:
+    """Default Phase 1 terminal reward should restore the building-count signal."""
+    from envs.building_layout_env import BuildingLayoutEnv
+
+    env = BuildingLayoutEnv(use_mock_simulation=True)
+    env.reset(seed=13)
+
+    try:
+        env.buildings = [(20, 20, 0.0), (40, 40, 0.0), (60, 60, 0.0)]
+        reward = env._compute_terminal_reward("no_valid_actions")
+        assert np.isclose(reward, 3.0)
+    finally:
+        env.close()
+
+
+def test_similarity_bonus_stays_active_near_frontier() -> None:
+    """Legacy reference replay bonus stays active once the target nears the best."""
+    from rl.env_wrappers import EpisodeMonitorEnv
+
+    env = EpisodeMonitorEnv(use_mock_simulation=True)
+    try:
+        env.sync_curriculum_state(curriculum_target=5, best_buildings=5)
+        assert env._should_apply_similarity_bonus(3)
+        assert env._should_apply_similarity_bonus(4)
+        assert env._should_apply_similarity_bonus(5)
+    finally:
+        env.close()
+
+
+def test_similarity_bonus_activates_during_curriculum_catchup() -> None:
+    """Early catch-up should get similarity guidance when a reference layout exists."""
+    from rl.env_wrappers import EpisodeMonitorEnv
+
+    env = EpisodeMonitorEnv(use_mock_simulation=True)
+    try:
+        env.sync_curriculum_state(curriculum_target=30, best_buildings=36)
+        env.set_reference_layout(
+            [
+                (20, 20, 0.0),
+                (40, 40, 0.0),
+                (60, 60, 0.0),
+                (80, 80, 0.0),
+            ],
+            building_count=36,
+        )
+        assert env._should_apply_similarity_bonus(29)
+        assert env._should_apply_similarity_bonus(30)
+        assert not env._should_apply_similarity_bonus(31)
+    finally:
+        env.close()
+
+
+def test_guided_start_activates_during_curriculum_catchup() -> None:
+    """Early catch-up should be allowed to use capped guided starts."""
+    from rl.env_wrappers import EpisodeMonitorEnv
+
+    env = EpisodeMonitorEnv(use_mock_simulation=True)
+    try:
+        env.sync_curriculum_state(curriculum_target=30, best_buildings=36)
+        env.set_reference_layout(
+            [
+                (20, 20, 0.0),
+                (40, 40, 0.0),
+                (60, 60, 0.0),
+                (80, 80, 0.0),
+            ],
+            building_count=36,
+        )
+        assert env._should_offer_guided_start()
+
+        env.sync_curriculum_state(curriculum_target=35, best_buildings=36)
+        assert env._should_offer_guided_start()
+    finally:
+        env.close()
+
+
+def test_early_guided_prefix_preserves_curriculum_reserve() -> None:
+    """Early guided starts must leave at least one building for the policy to place."""
+    from rl.env_wrappers import EpisodeMonitorEnv
+
+    env = EpisodeMonitorEnv(use_mock_simulation=True)
+    old_min_reference = EpisodeMonitorEnv.min_reference_buildings_for_guided
+    old_prefix_reserve = EpisodeMonitorEnv.early_guided_prefix_reserve
+    try:
+        EpisodeMonitorEnv.min_reference_buildings_for_guided = 2
+        EpisodeMonitorEnv.early_guided_prefix_reserve = 1
+        env.reset(seed=5)
+        env.sync_curriculum_state(curriculum_target=10, best_buildings=16)
+        env.set_reference_layout(
+            [(20 + 20 * i, 20 + 10 * i, 0.0) for i in range(16)],
+            building_count=16,
+        )
+
+        start_positions = env._select_guided_start_positions()
+        assert start_positions
+        assert len(start_positions) <= 9
+
+        env.sync_curriculum_state(curriculum_target=2, best_buildings=3)
+        env.set_reference_layout(
+            [
+                (20, 20, 0.0),
+                (40, 40, 0.0),
+                (60, 60, 0.0),
+            ],
+            building_count=3,
+        )
+        start_positions = env._select_guided_start_positions()
+        assert start_positions
+        assert len(start_positions) <= 1
+
+        env.sync_curriculum_state(curriculum_target=1, best_buildings=2)
+        env.set_reference_layout(
+            [
+                (20, 20, 0.0),
+                (40, 40, 0.0),
+            ],
+            building_count=2,
+        )
+        assert not env._should_offer_guided_start()
+    finally:
+        EpisodeMonitorEnv.min_reference_buildings_for_guided = old_min_reference
+        EpisodeMonitorEnv.early_guided_prefix_reserve = old_prefix_reserve
+        env.close()
+
+
+def test_new_reference_layout_rearms_annealed_guidance_counters() -> None:
+    """A newly broadcast best layout should reset worker-local annealing counters."""
+    from rl.env_wrappers import EpisodeMonitorEnv
+
+    env = EpisodeMonitorEnv(use_mock_simulation=True)
+    try:
+        env.sync_curriculum_state(curriculum_target=30, best_buildings=36)
+        env.set_reference_layout(
+            [
+                (20, 20, 0.0),
+                (40, 40, 0.0),
+                (60, 60, 0.0),
+                (80, 80, 0.0),
+            ],
+            building_count=36,
+        )
+        first_generation = env._reference_generation
+        env._guided_episodes_since_reference = 3
+        env._guided_placements_since_reference = 6
+
+        env.set_reference_layout(
+            [
+                (25, 25, 0.0),
+                (45, 45, 0.0),
+                (65, 65, 0.0),
+                (85, 85, 0.0),
+                (105, 105, 0.0),
+            ],
+            building_count=37,
+        )
+
+        assert env._reference_generation == first_generation + 1
+        assert env._guided_episodes_since_reference == 0
+        assert env._guided_placements_since_reference == 0
+    finally:
+        env.close()
+
+
+def test_early_guided_probability_decays_after_guided_resets() -> None:
+    """Early guided-start probability should decay after repeated guided resets."""
+    from rl.env_wrappers import EpisodeMonitorEnv
+
+    env = EpisodeMonitorEnv(use_mock_simulation=True)
+    old_guided = EpisodeMonitorEnv.guided_exploration_prob
+    old_early_guided = EpisodeMonitorEnv.early_guided_exploration_prob
+    old_episode_budget = EpisodeMonitorEnv.early_guided_episode_budget
+    old_decay_floor = EpisodeMonitorEnv.early_guidance_decay_floor
+    try:
+        env.sync_curriculum_state(
+            curriculum_target=30,
+            best_buildings=36,
+            curriculum_config={
+                "guided_exploration_prob": 0.15,
+                "early_guided_exploration_prob": 0.35,
+                "early_guided_episode_budget": 4,
+                "early_guidance_decay_floor": 0.25,
+            },
+        )
+        env.set_reference_layout(
+            [
+                (20, 20, 0.0),
+                (40, 40, 0.0),
+                (60, 60, 0.0),
+                (80, 80, 0.0),
+            ],
+            building_count=36,
+        )
+
+        initial_prob = env._get_active_guided_exploration_prob()
+        env._guided_episodes_since_reference = 2
+        mid_prob = env._get_active_guided_exploration_prob()
+        env._guided_episodes_since_reference = 4
+        floor_prob = env._get_active_guided_exploration_prob()
+
+        assert np.isclose(initial_prob, 0.35)
+        assert np.isclose(mid_prob, 0.275)
+        assert np.isclose(floor_prob, 0.20)
+        assert floor_prob < mid_prob < initial_prob
+    finally:
+        EpisodeMonitorEnv.guided_exploration_prob = old_guided
+        EpisodeMonitorEnv.early_guided_exploration_prob = old_early_guided
+        EpisodeMonitorEnv.early_guided_episode_budget = old_episode_budget
+        EpisodeMonitorEnv.early_guidance_decay_floor = old_decay_floor
+        env.close()
+
+
+def test_early_similarity_bonus_decays_after_assisted_placements() -> None:
+    """Early similarity bonus should decay after repeated assisted placements."""
+    from rl.env_wrappers import EpisodeMonitorEnv
+
+    env = EpisodeMonitorEnv(use_mock_simulation=True)
+    old_reference_bonus = EpisodeMonitorEnv.reference_similarity_bonus
+    old_early_reference_bonus = EpisodeMonitorEnv.early_reference_similarity_bonus
+    old_placement_budget = EpisodeMonitorEnv.early_similarity_placement_budget
+    old_decay_floor = EpisodeMonitorEnv.early_guidance_decay_floor
+    try:
+        env.sync_curriculum_state(
+            curriculum_target=30,
+            best_buildings=36,
+            curriculum_config={
+                "reference_similarity_bonus": 0.5,
+                "early_reference_similarity_bonus": 0.75,
+                "early_similarity_placement_budget": 12,
+                "early_guidance_decay_floor": 0.25,
+            },
+        )
+        env.set_reference_layout(
+            [
+                (20, 20, 0.0),
+                (40, 40, 0.0),
+                (60, 60, 0.0),
+                (80, 80, 0.0),
+            ],
+            building_count=36,
+        )
+
+        initial_bonus = env._get_active_reference_similarity_bonus()
+        for _ in range(6):
+            env._record_similarity_guidance_use(0.1)
+        mid_bonus = env._get_active_reference_similarity_bonus()
+        for _ in range(6):
+            env._record_similarity_guidance_use(0.1)
+        floor_bonus = env._get_active_reference_similarity_bonus()
+
+        assert np.isclose(initial_bonus, 0.75)
+        assert np.isclose(mid_bonus, 0.65625)
+        assert np.isclose(floor_bonus, 0.5625)
+        assert floor_bonus < mid_bonus < initial_bonus
+    finally:
+        EpisodeMonitorEnv.reference_similarity_bonus = old_reference_bonus
+        EpisodeMonitorEnv.early_reference_similarity_bonus = old_early_reference_bonus
+        EpisodeMonitorEnv.early_similarity_placement_budget = old_placement_budget
+        EpisodeMonitorEnv.early_guidance_decay_floor = old_decay_floor
+        env.close()
+
+
+def test_similarity_guidance_accounting_matches_step_paths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Similarity annealing should advance once in both step paths."""
+    from envs.building_layout_env import BuildingLayoutEnv
+    from rl.env_wrappers import EpisodeMonitorEnv
+
+    env = EpisodeMonitorEnv(use_mock_simulation=True)
+    try:
+        obs, _ = env.reset(seed=11)
+        env.sync_curriculum_state(curriculum_target=30, best_buildings=36)
+        env.set_reference_layout(
+            [
+                (20, 20, 0.0),
+                (40, 40, 0.0),
+                (60, 60, 0.0),
+                (80, 80, 0.0),
+            ],
+            building_count=36,
+        )
+
+        def fake_step(self, action: int):
+            del action
+            self.buildings = [(20, 20, 0.0)]
+            info = {"placement_valid": True, "valid_actions_remaining": 10}
+            return obs, 0.0, False, False, info
+
+        def fake_finalize(self):
+            self.buildings = [(20, 20, 0.0)]
+            info = {"placement_valid": True, "valid_actions_remaining": 10}
+            return obs, 0.0, False, False, info
+
+        monkeypatch.setattr(BuildingLayoutEnv, "step", fake_step)
+        env.step(0)
+        assert env._guided_placements_since_reference == 1
+
+        env._guided_placements_since_reference = 0
+        monkeypatch.setattr(BuildingLayoutEnv, "finalize_step", fake_finalize)
+        env.finalize_step()
+        assert env._guided_placements_since_reference == 1
+    finally:
+        env.close()
+
+
+def test_helper_shaping_stays_active_from_start() -> None:
+    """Legacy helper shaping is effectively available throughout training."""
+    from rl.env_wrappers import EpisodeMonitorEnv
+
+    env = EpisodeMonitorEnv(use_mock_simulation=True)
+    try:
+        env.set_reference_layout(
+            [
+                (20, 20, 0.0),
+                (40, 40, 0.0),
+                (60, 60, 0.0),
+                (80, 80, 0.0),
+            ],
+            building_count=4,
+        )
+        env.sync_curriculum_state(curriculum_target=3, best_buildings=4)
+
+        assert env._helper_shaping_active()
+        assert env._should_apply_similarity_bonus(2)
+    finally:
+        env.close()
+
+
+def test_worker_curriculum_config_round_trips_guidance_fields() -> None:
+    """Worker sync config should preserve annealed early-guidance fields."""
+    from rl.env_wrappers import EpisodeMonitorEnv
+
+    env = EpisodeMonitorEnv(use_mock_simulation=True)
+    old_guided_exploration_prob = EpisodeMonitorEnv.guided_exploration_prob
+    old_early_guided_exploration_prob = EpisodeMonitorEnv.early_guided_exploration_prob
+    old_reference_similarity_bonus = EpisodeMonitorEnv.reference_similarity_bonus
+    old_early_reference_similarity_bonus = EpisodeMonitorEnv.early_reference_similarity_bonus
+    old_min_reference = EpisodeMonitorEnv.min_reference_buildings_for_guided
+    old_prefix_reserve = EpisodeMonitorEnv.early_guided_prefix_reserve
+    old_episode_budget = EpisodeMonitorEnv.early_guided_episode_budget
+    old_placement_budget = EpisodeMonitorEnv.early_similarity_placement_budget
+    old_decay_floor = EpisodeMonitorEnv.early_guidance_decay_floor
+    try:
+        env.sync_curriculum_state(
+            curriculum_target=3,
+            best_buildings=4,
+            curriculum_config={
+                "guided_exploration_prob": 0.25,
+                "early_guided_exploration_prob": 0.45,
+                "reference_similarity_bonus": 0.75,
+                "early_reference_similarity_bonus": 0.9,
+                "min_reference_buildings_for_guided": 3,
+                "early_guided_prefix_reserve": 2,
+                "early_guided_episode_budget": 5,
+                "early_similarity_placement_budget": 11,
+                "early_guidance_decay_floor": 0.4,
+            },
+        )
+
+        synced_config = env.get_synced_curriculum_config()
+        assert synced_config["guided_exploration_prob"] == 0.25
+        assert synced_config["early_guided_exploration_prob"] == 0.45
+        assert synced_config["reference_similarity_bonus"] == 0.75
+        assert synced_config["early_reference_similarity_bonus"] == 0.9
+        assert synced_config["min_reference_buildings_for_guided"] == 3
+        assert synced_config["early_guided_prefix_reserve"] == 2
+        assert synced_config["early_guided_episode_budget"] == 5
+        assert synced_config["early_similarity_placement_budget"] == 11
+        assert np.isclose(synced_config["early_guidance_decay_floor"], 0.4)
+        assert env._helper_shaping_active()
+    finally:
+        EpisodeMonitorEnv.guided_exploration_prob = old_guided_exploration_prob
+        EpisodeMonitorEnv.early_guided_exploration_prob = old_early_guided_exploration_prob
+        EpisodeMonitorEnv.reference_similarity_bonus = old_reference_similarity_bonus
+        EpisodeMonitorEnv.early_reference_similarity_bonus = old_early_reference_similarity_bonus
+        EpisodeMonitorEnv.min_reference_buildings_for_guided = old_min_reference
+        EpisodeMonitorEnv.early_guided_prefix_reserve = old_prefix_reserve
+        EpisodeMonitorEnv.early_guided_episode_budget = old_episode_budget
+        EpisodeMonitorEnv.early_similarity_placement_budget = old_placement_budget
+        EpisodeMonitorEnv.early_guidance_decay_floor = old_decay_floor
+        env.close()
+
+
+def test_curriculum_terminal_adjustment_uses_configured_scales() -> None:
+    """Terminal curriculum shaping should respect the configured reward scales."""
+    from rl.env_wrappers import EpisodeMonitorEnv
+
+    env = EpisodeMonitorEnv(use_mock_simulation=True)
+    old_excess = EpisodeMonitorEnv.curriculum_excess_bonus
+    old_meet = EpisodeMonitorEnv.curriculum_meet_bonus
+    old_penalty = EpisodeMonitorEnv.curriculum_penalty_scale
+    try:
+        EpisodeMonitorEnv.curriculum_excess_bonus = 3.0
+        EpisodeMonitorEnv.curriculum_meet_bonus = 1.0
+        EpisodeMonitorEnv.curriculum_penalty_scale = 0.5
+        env.sync_curriculum_state(curriculum_target=30, best_buildings=30)
+
+        assert np.isclose(env._compute_curriculum_terminal_adjustment(32, 30), 6.0)
+        assert np.isclose(env._compute_curriculum_terminal_adjustment(30, 30), 1.0)
+        assert np.isclose(env._compute_curriculum_terminal_adjustment(28, 30), -1.0)
+    finally:
+        EpisodeMonitorEnv.curriculum_excess_bonus = old_excess
+        EpisodeMonitorEnv.curriculum_meet_bonus = old_meet
+        EpisodeMonitorEnv.curriculum_penalty_scale = old_penalty
+        env.close()
+
+
+def test_low_targets_still_use_standard_terminal_adjustment_scales() -> None:
+    """Low curriculum targets should still use the standard legacy terminal shaping."""
+    from rl.env_wrappers import EpisodeMonitorEnv
+
+    env = EpisodeMonitorEnv(use_mock_simulation=True)
+    old_curriculum_excess = EpisodeMonitorEnv.curriculum_excess_bonus
+    old_curriculum_meet = EpisodeMonitorEnv.curriculum_meet_bonus
+    old_curriculum_penalty = EpisodeMonitorEnv.curriculum_penalty_scale
+    old_early_excess = EpisodeMonitorEnv.early_curriculum_excess_bonus
+    old_early_meet = EpisodeMonitorEnv.early_curriculum_meet_bonus
+    old_early_penalty = EpisodeMonitorEnv.early_curriculum_penalty_scale
+    try:
+        EpisodeMonitorEnv.curriculum_excess_bonus = 3.0
+        EpisodeMonitorEnv.curriculum_meet_bonus = 1.0
+        EpisodeMonitorEnv.curriculum_penalty_scale = 0.5
+        EpisodeMonitorEnv.early_curriculum_excess_bonus = 10.0
+        EpisodeMonitorEnv.early_curriculum_meet_bonus = 2.0
+        EpisodeMonitorEnv.early_curriculum_penalty_scale = 1.0
+        env.sync_curriculum_state(curriculum_target=3, best_buildings=3)
+
+        assert np.isclose(env._compute_curriculum_terminal_adjustment(4, 3), 3.0)
+        assert np.isclose(env._compute_curriculum_terminal_adjustment(3, 3), 1.0)
+        assert np.isclose(env._compute_curriculum_terminal_adjustment(2, 3), -0.5)
+    finally:
+        EpisodeMonitorEnv.curriculum_excess_bonus = old_curriculum_excess
+        EpisodeMonitorEnv.curriculum_meet_bonus = old_curriculum_meet
+        EpisodeMonitorEnv.curriculum_penalty_scale = old_curriculum_penalty
+        EpisodeMonitorEnv.early_curriculum_excess_bonus = old_early_excess
+        EpisodeMonitorEnv.early_curriculum_meet_bonus = old_early_meet
+        EpisodeMonitorEnv.early_curriculum_penalty_scale = old_early_penalty
+        env.close()
+
+
+def test_phase1_controller_uses_standard_window_and_threshold(tmp_path) -> None:
+    """The restored controller should always use the standard strict window."""
+    from rl.train import TerminationCallback
+
+    callback = TerminationCallback(
+        save_dir=str(tmp_path / "models"),
+        layouts_dir=str(tmp_path / "layouts"),
+        output_dir=str(tmp_path / "results"),
+        is_phase2=False,
+    )
+
+    callback.reliability_window = 100
+    callback.curriculum_threshold = 0.8
+    callback.early_reliability_window = 20
+    callback.early_curriculum_threshold = 0.6
+    callback.fast_start_target_max = 4
+
+    callback.curriculum_target = 3
+    assert callback._get_phase1_regime() == "standard"
+    assert callback._get_active_curriculum_window() == 100
+    assert np.isclose(callback._get_active_curriculum_threshold(), 0.8)
+
+    callback.curriculum_target = 4
+    assert callback._get_phase1_regime() == "standard"
+    assert callback._get_active_curriculum_window() == 100
+    assert np.isclose(callback._get_active_curriculum_threshold(), 0.8)
+
+
+def test_batched_vec_env_seed_queues_reset_seeds() -> None:
+    """Queued seeds should be consumed on batched resets rather than ignored."""
+    from envs.batched_vec_env import BatchedSunlightVecEnv
+    from envs.building_layout_env import BuildingLayoutEnv
+
+    env = BuildingLayoutEnv(
+        use_mock_simulation=True,
+        deferred_simulation=True,
+    )
+    original_reset = env.reset
+    recorded_seeds = []
+
+    def tracking_reset(*, seed=None, options=None):
+        recorded_seeds.append(seed)
+        return original_reset(seed=seed, options=options)
+
+    env.reset = tracking_reset  # type: ignore[assignment]
+
+    vec_env = BatchedSunlightVecEnv([env], device="cpu")
+    try:
+        assert vec_env.seed(123) == [123]
+        vec_env.reset()
+        assert recorded_seeds[-1] == 123
+
+        assert vec_env.seed(321) == [321]
+        vec_env._reset_env(0)
+        assert recorded_seeds[-1] == 321
+    finally:
+        vec_env.close()
+
 # Test 1: Import modules
 print("\n[Test 1] Importing modules...")
 try:
@@ -131,7 +799,7 @@ try:
         use_mock_simulation=True,
     )
     print("  [PASS] Environment created")
-    print(f"         Observation space: {env.observation_space.shape}")
+    print(f"         Observation space: {_spatial_space_shape(env)}")
     print(f"         Action space: Discrete({env.action_space.n})")
 except Exception as e:
     print(f"  [FAIL] Environment creation failed: {e}")
@@ -142,11 +810,13 @@ print("\n[Test 6] Testing environment reset...")
 try:
     obs, info = env.reset(seed=42)
     print(f"  [PASS] Reset successful")
-    print(f"         Observation shape: {obs.shape}")
+    print(f"         Observation shape: {_spatial_obs(obs).shape}")
     print(f"         Info: {info}")
     # Observation shape should match environment's site dimensions
     expected_shape = (4, env.site_height, env.site_width)
-    assert obs.shape == expected_shape, f"Wrong observation shape: {obs.shape}, expected {expected_shape}"
+    assert _spatial_obs(obs).shape == expected_shape, (
+        f"Wrong observation shape: {_spatial_obs(obs).shape}, expected {expected_shape}"
+    )
 except Exception as e:
     print(f"  [FAIL] Reset failed: {e}")
 
@@ -211,7 +881,7 @@ if boundary_ok:
 print("\n[Test 10] Testing spacing constraint validation...")
 # First, place a building at (100, 100)
 env.reset(seed=42)
-env.buildings = [(100, 100)]  # Manually add a building for testing
+env.buildings = [(100, 100, default_rotation)]  # Manually add a building for testing
 
 # Spacing constraints (from building_layout_env.py):
 # - E-W: When buildings are side-by-side (N-S projections overlap), 
@@ -314,7 +984,10 @@ try:
     import torch
     
     # Create a dummy observation matching the environment's observation space
-    dummy_obs = torch.zeros(1, *env.observation_space.shape)  # (1, 4, site_height, site_width)
+    dummy_obs = {
+        "spatial": torch.zeros(1, *_spatial_space_shape(env)),
+        "scalars": torch.zeros(1, env.observation_space.spaces["scalars"].shape[0]),
+    }
     
     # Test CustomCNN
     cnn = CustomCNN(env.observation_space, features_dim=256)
@@ -404,7 +1077,7 @@ try:
             # with simple shadow approximation north of buildings
             sunlight_grid = np.full((200, 200), 480.0, dtype=np.float32)
             # Add simple shadow effect north of each building (for visual testing)
-            for (bx, by) in buildings:
+            for (bx, by, _rotation) in buildings:
                 # Shadow extends north from building
                 shadow_length = 54 * 1.2  # ~65m shadow based on building height
                 x_start = max(0, int(bx - 15))
@@ -473,7 +1146,10 @@ try:
         # Verify dimensions
         assert env_400.site_width == 400, f"Expected site_width=400, got {env_400.site_width}"
         assert env_400.site_height == 400, f"Expected site_height=400, got {env_400.site_height}"
-        assert obs_400.shape == (4, 400, 400), f"Expected obs shape (4, 400, 400), got {obs_400.shape}"
+        assert _spatial_obs(obs_400).shape == env_400.observation_space.spaces["spatial"].shape, (
+            f"Expected obs shape {env_400.observation_space.spaces['spatial'].shape}, "
+            f"got {_spatial_obs(obs_400).shape}"
+        )
         
         # Verify action space
         # With BUILDING_WIDTH=35: valid_x_max=383, num_valid_x=367
@@ -483,16 +1159,19 @@ try:
         assert env_400.action_space.n == expected_actions_400, \
             f"Action space mismatch: {env_400.action_space.n}"
         
-        # Test that CNN works with 400x400 input
+        # Test that CNN works with the capped large-scene policy observation size.
         import torch
-        dummy_obs_400 = torch.zeros(1, 4, 400, 400)
+        dummy_obs_400 = {
+            "spatial": torch.zeros((1, *env_400.observation_space.spaces["spatial"].shape)),
+            "scalars": torch.zeros(1, env_400.observation_space.spaces["scalars"].shape[0]),
+        }
         cnn_400 = CustomCNN(env_400.observation_space, features_dim=256)
         output_400 = cnn_400(dummy_obs_400)
         assert output_400.shape == (1, 256), f"CNN output wrong shape: {output_400.shape}"
         
         print(f"  [PASS] 400x400 environment created successfully")
         print(f"         Site dimensions: {env_400.site_width}m x {env_400.site_height}m")
-        print(f"         Observation shape: {obs_400.shape}")
+        print(f"         Observation shape: {_spatial_obs(obs_400).shape}")
         print(f"         Action space: {env_400.action_space.n} actions")
         print(f"         CNN output shape: {output_400.shape}")
         
@@ -638,7 +1317,7 @@ def run_real_training_5_episodes():
         
         if buildings:
             print(f"  Building Centers:")
-            for i, (bx, by) in enumerate(buildings):
+            for i, (bx, by, _rotation) in enumerate(buildings):
                 print(f"    B{i+1}: ({bx}, {by})")
         
         # Visualize and save

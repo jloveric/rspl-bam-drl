@@ -5,11 +5,12 @@ Provides a high-level interface for training and evaluating MaskablePPO agents
 on the BuildingLayoutEnv with action masking for hard constraints.
 """
 import os
-import yaml
 from pathlib import Path
 from typing import Optional, Dict, Any, Callable, Type, Union
 
 import numpy as np
+import yaml
+from gymnasium import spaces
 from sb3_contrib import MaskablePPO
 from sb3_contrib.common.maskable.utils import get_action_masks
 from sb3_contrib.common.wrappers import ActionMasker
@@ -276,7 +277,7 @@ class PPOAgent:
         """Get default configuration."""
         return {
             'policy': {
-                'type': 'CnnPolicy',
+                'type': 'MultiInputPolicy',
                 'features_extractor': {
                     'class': 'CustomCNN',
                     'features_dim': 256,
@@ -307,13 +308,6 @@ class PPOAgent:
                 'use_mock_simulation': True,
                 'max_buildings': 10,
                 'render_mode': None,
-                'rotation': {
-                    'enabled': False,
-                    'min_deg': -45.0,
-                    'max_deg': 45.0,
-                    'step_deg': 5.0,
-                    'default_deg': 0.0,
-                },
             },
             'penalty': {
                 'window_k': 50,       # Window size for invalid_rate calculation
@@ -360,11 +354,6 @@ class PPOAgent:
                 max_buildings=env_config.get('max_buildings', 10),
                 use_mock_simulation=env_config.get('use_mock_simulation', True),
                 render_mode=env_config.get('render_mode', None),
-                rotation_enabled=env_config.get('rotation', {}).get('enabled', False),
-                rotation_min_deg=env_config.get('rotation', {}).get('min_deg', -45.0),
-                rotation_max_deg=env_config.get('rotation', {}).get('max_deg', 45.0),
-                rotation_step_deg=env_config.get('rotation', {}).get('step_deg', 5.0),
-                rotation_default_deg=env_config.get('rotation', {}).get('default_deg', 0.0),
                 # Dynamic penalty hyperparameters
                 penalty_window_k=penalty_config.get('window_k', 50),
                 penalty_alpha=penalty_config.get('alpha', 1.0),
@@ -420,6 +409,7 @@ class PPOAgent:
             'features_extractor_kwargs': {
                 'features_dim': features_dim,
             },
+            'normalize_images': False,
         }
     
     def _get_ppo_kwargs(self) -> Dict[str, Any]:
@@ -516,9 +506,16 @@ class PPOAgent:
             # Create new model with action masking
             policy_kwargs = self._get_policy_kwargs()
             ppo_kwargs = self._get_ppo_kwargs()
+            policy_type = self.config.get('policy', {}).get('type', 'MultiInputPolicy')
+            if (
+                self.env is not None
+                and isinstance(self.env.observation_space, spaces.Dict)
+                and policy_type == 'CnnPolicy'
+            ):
+                policy_type = 'MultiInputPolicy'
             
             self.model = MaskablePPO(
-                policy='CnnPolicy',
+                policy=policy_type,
                 env=self.env,
                 policy_kwargs=policy_kwargs,
                 tensorboard_log=log_dir,
@@ -598,7 +595,7 @@ class PPOAgent:
     
     def predict(
         self,
-        observation: np.ndarray,
+        observation: Any,
         action_masks: Optional[np.ndarray] = None,
         deterministic: bool = True,
     ) -> tuple:

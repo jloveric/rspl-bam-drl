@@ -1,0 +1,22 @@
+# Mask Scene 08: Hexagon — right tapered, bottom corners cut
+# =============================================================================
+# A hexagonal boundary with the right side tapering and both bottom corners
+# trimmed, creating a complex asymmetric shape.
+# =============================================================================
+
+name: "mask_scene_08"
+description: "Hexagon boundary — right side tapers, both bottom corners cut"
+
+site:
+  width: 400
+  height: 400
+
+boundary:
+  - [0, 0]
+  - [250, 0]
+  - [400, 250]
+  - [250, 400]
+  - [100, 400]
+  - [0, 300]
+
+obstacles: []

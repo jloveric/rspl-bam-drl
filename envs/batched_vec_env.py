@@ -13,6 +13,9 @@ Performance Benefit:
 - Sequential: N envs = N GPU calls, ~1.7 SPS total (GPU underutilized)
 - Batched: N envs = 1 GPU call, near-linear scaling with N
 """
+import os
+import time
+import multiprocessing as mp
 import numpy as np
 import torch
 from typing import List, Tuple, Dict, Any, Optional, Callable, Union
@@ -25,9 +28,36 @@ try:
 except ImportError:
     HAS_SB3 = False
     VecEnv = object  # Fallback
+    VecEnvObs = Any  # Type fallback when SB3 is unavailable
+    VecEnvStepReturn = Any  # Type fallback when SB3 is unavailable
 
 from envs.building_layout_env import BuildingLayoutEnv
 from simulator.batched_sunlight import BatchedSunlightAnalyzer
+
+
+PERF_DEBUG = os.getenv("BS_PERF_DEBUG", "0") == "1"
+
+
+def _stack_observations(observations: List[VecEnvObs]) -> VecEnvObs:
+    """Stack per-environment observations into a VecEnv batch."""
+    first_obs = observations[0]
+    if isinstance(first_obs, dict):
+        return {
+            key: np.stack([obs[key] for obs in observations], axis=0)
+            for key in first_obs
+        }
+    return np.stack(observations, axis=0)
+
+
+def _concat_observation_batches(observation_batches: List[VecEnvObs]) -> VecEnvObs:
+    """Concatenate already-batched observations returned by worker processes."""
+    first_batch = observation_batches[0]
+    if isinstance(first_batch, dict):
+        return {
+            key: np.concatenate([obs[key] for obs in observation_batches], axis=0)
+            for key in first_batch
+        }
+    return np.concatenate(observation_batches, axis=0)
 
 
 class BatchedSunlightVecEnv(VecEnv if HAS_SB3 else object):
@@ -83,7 +113,7 @@ class BatchedSunlightVecEnv(VecEnv if HAS_SB3 else object):
         self.site_width = self._ref_env.site_width
         self.site_height = self._ref_env.site_height
         self.obstacles = self._ref_env.scene.obstacles
-        self.rotation_enabled = getattr(self._ref_env, 'rotation_enabled', False)
+        self._pending_reset_seeds: List[Optional[int]] = [None] * self.num_envs
         
         # Verify all environments have same configuration
         for i, env in enumerate(envs):
@@ -95,15 +125,13 @@ class BatchedSunlightVecEnv(VecEnv if HAS_SB3 else object):
         # Initialize batched analyzer for shared simulation
         self.device = device
         self.use_shadow_projection = use_shadow_projection
-        if self.rotation_enabled and self.use_shadow_projection:
-            print("Rotation enabled - disabling shadow projection for correctness")
-            self.use_shadow_projection = False
         self.batched_analyzer = BatchedSunlightAnalyzer(
             n_envs=self.num_envs,
             grid_size=max(self.site_width, self.site_height),
             config_path=config_path,
             device=device,
             obstacles=self.obstacles,
+            precompute_shadow_templates=self.use_shadow_projection,
         )
         
         # VecEnv interface requirements
@@ -121,7 +149,7 @@ class BatchedSunlightVecEnv(VecEnv if HAS_SB3 else object):
         
         # Cached observations and infos
         self._obs = None
-        self._infos = [{}] * self.num_envs
+        self._infos = [{} for _ in range(self.num_envs)]
         
         print(f"BatchedSunlightVecEnv initialized:")
         print(f"  Environments: {self.num_envs}")
@@ -162,6 +190,7 @@ class BatchedSunlightVecEnv(VecEnv if HAS_SB3 else object):
         actions = self._actions
         self._actions = None
         
+        perf_start = time.perf_counter()
         # Phase 1: Apply actions to all environments (without simulation)
         # Each environment updates its building state but skips simulation
         partial_results = []
@@ -169,54 +198,31 @@ class BatchedSunlightVecEnv(VecEnv if HAS_SB3 else object):
             # Apply action in deferred mode - this updates buildings but doesn't run simulation
             obs, reward, terminated, truncated, info = env.step_deferred(int(actions[i]))
             partial_results.append((obs, reward, terminated, truncated, info))
+        phase1_end = time.perf_counter()
         
         # Phase 2: Collect building states from all environments
         all_buildings = [env.buildings.copy() for env in self.envs]
+        phase2_end = time.perf_counter()
         
         # Phase 3: Run ONE batched GPU simulation
         if self.use_shadow_projection:
             sunlight_grids = self.batched_analyzer.analyze_batched_shadow(all_buildings)
         else:
             sunlight_grids = self.batched_analyzer.analyze_batched(all_buildings)
+        phase3_end = time.perf_counter()
         
-        # Phase 4: Batch-compute sunlight masks on GPU, then distribute
-        ref = self.envs[0]
-        device = self.batched_analyzer.ground_points.device
-
-        # Cache facade indices on first call
-        if not hasattr(self, '_facade_linear_idx_t'):
-            half_depth = 16 // 2
-            half_width = 35 // 2
-            facade_offsets = np.arange(-half_width, half_width, dtype=np.float32)
-            local_y = -(half_depth + 1.0)
-            cx = np.arange(ref.valid_x_min, ref.valid_x_max + 1)
-            cy = np.arange(ref.valid_y_min, ref.valid_y_max + 1)
-            cx_g, cy_g = np.meshgrid(cx, cy)
-            fx = np.rint(cx_g[:, :, np.newaxis] + facade_offsets).astype(np.int64)
-            fy = np.rint(cy_g[:, :, np.newaxis] + local_y).astype(np.int64)
-            fx = np.clip(fx, 0, ref.site_width - 1)
-            fy = np.clip(fy, 0, ref.site_height - 1)
-            linear = fy * ref.site_width + fx  # (num_valid_y, num_valid_x, n_facade)
-            self._facade_linear_idx_t = torch.as_tensor(
-                linear.reshape(-1), dtype=torch.long, device=device
-            )
-            self._n_facade = fx.shape[2]
-
-        grid_t = torch.as_tensor(
-            np.stack(sunlight_grids, axis=0), dtype=torch.float32, device=device
-        )  # (n_envs, H, W)
-        grid_flat = grid_t.reshape(self.num_envs, -1)  # (n_envs, H*W)
-        facade_vals = grid_flat[:, self._facade_linear_idx_t]  # (n_envs, P*F)
-        facade_vals = facade_vals.reshape(self.num_envs, ref.num_positions, self._n_facade)
-        feasible = torch.amin(facade_vals, dim=2) >= ref.min_daylight  # (n_envs, P)
-        feasible_np = feasible.cpu().numpy()
-
+        # Phase 4: Recompute sunlight masks in batch and distribute results.
+        batched_masks = BuildingLayoutEnv.compute_sunlight_feasibility_masks_batch(
+            self.envs, sunlight_grids
+        )
+        phase4_mask_end = time.perf_counter()
         for i, env in enumerate(self.envs):
-            env.sunlight_grid = np.clip(sunlight_grids[i] / 480.0, 0.0, 1.0)
-            env.sunlight_sim_result = {'sunlight_grid': sunlight_grids[i]}
-            mask = np.zeros(env.total_actions, dtype=bool)
-            mask[:env.num_positions] = feasible_np[i]
-            env.sunlight_feasibility_mask = mask
+            env.apply_batched_simulation_result(
+                sunlight_grids[i],
+                precomputed_mask=batched_masks[i],
+                defer_mask_recompute=False,
+            )
+        phase4_apply_end = time.perf_counter()
         
         # Phase 5: Finalize step results (compute rewards, masks, observations)
         observations = []
@@ -227,23 +233,39 @@ class BatchedSunlightVecEnv(VecEnv if HAS_SB3 else object):
         
         for i, env in enumerate(self.envs):
             obs, reward, terminated, truncated, info = env.finalize_step()
+
+            done = terminated or truncated
+            if done:
+                info["terminal_observation"] = obs
+                obs, _reset_info = self._reset_env(i)
+            
             observations.append(obs)
             rewards.append(reward)
             terminateds.append(terminated)
             truncateds.append(truncated)
             infos.append(info)
-            
-            # Track which environments need reset
-            self._needs_reset[i] = terminated or truncated
+            self._needs_reset[i] = False
+        phase5_end = time.perf_counter()
         
         # Stack results
-        obs_array = np.stack(observations, axis=0)
+        obs_array = _stack_observations(observations)
         reward_array = np.array(rewards, dtype=np.float32)
         done_array = np.array([t or tr for t, tr in zip(terminateds, truncateds)], dtype=bool)
         
         # SB3 uses 'dones' not separate terminated/truncated arrays
         self._obs = obs_array
         self._infos = infos
+        if PERF_DEBUG:
+            print(
+                "[PERF][BatchedSunlightVecEnv.step_wait] "
+                f"phase1_step_deferred={phase1_end - perf_start:.4f}s, "
+                f"phase2_collect_buildings={phase2_end - phase1_end:.4f}s, "
+                f"phase3_batched_sim={phase3_end - phase2_end:.4f}s, "
+                f"phase4_mask_batch={phase4_mask_end - phase3_end:.4f}s, "
+                f"phase4_apply_results={phase4_apply_end - phase4_mask_end:.4f}s, "
+                f"phase5_finalize={phase5_end - phase4_apply_end:.4f}s, "
+                f"total={phase5_end - perf_start:.4f}s"
+            )
         
         return obs_array, reward_array, done_array, infos
     
@@ -261,6 +283,16 @@ class BatchedSunlightVecEnv(VecEnv if HAS_SB3 else object):
         """
         self.step_async(actions)
         return self.step_wait()
+
+    def _reset_env(self, env_idx: int) -> Tuple[VecEnvObs, Dict[str, Any]]:
+        """Reset one environment, consuming any queued seed for deterministic resets."""
+        seed = self._pending_reset_seeds[env_idx]
+        if seed is None:
+            obs, info = self.envs[env_idx].reset()
+        else:
+            obs, info = self.envs[env_idx].reset(seed=seed)
+            self._pending_reset_seeds[env_idx] = None
+        return obs, info
     
     def reset(self) -> VecEnvObs:
         """
@@ -272,13 +304,13 @@ class BatchedSunlightVecEnv(VecEnv if HAS_SB3 else object):
         observations = []
         self._infos = []
         
-        for env in self.envs:
-            obs, info = env.reset()
+        for env_idx, _env in enumerate(self.envs):
+            obs, info = self._reset_env(env_idx)
             observations.append(obs)
             self._infos.append(info)
         
         self._needs_reset[:] = False
-        self._obs = np.stack(observations, axis=0)
+        self._obs = _stack_observations(observations)
         return self._obs
     
     def close(self) -> None:
@@ -395,8 +427,11 @@ class BatchedSunlightVecEnv(VecEnv if HAS_SB3 else object):
     def seed(self, seed: Optional[int] = None) -> List[Optional[int]]:
         """Seed all environments."""
         if seed is None:
+            self._pending_reset_seeds = [None] * self.num_envs
             return [None] * self.num_envs
-        return [env.reset(seed=seed + i)[1].get('seed') for i, env in enumerate(self.envs)]
+        seeds = [seed + i for i in range(self.num_envs)]
+        self._pending_reset_seeds = list(seeds)
+        return seeds
     
     # ===========================================================================
     # Action Mask Support for MaskablePPO
@@ -449,11 +484,10 @@ class MultiGPUBatchedVecEnv(VecEnv if HAS_SB3 else object):
         max_buildings: Optional[int] = None,
         base_seed: int = 42,
         use_shadow_projection: bool = False,
-        rotation_enabled: bool = False,
-        rotation_min_deg: float = -45.0,
-        rotation_max_deg: float = 45.0,
-        rotation_step_deg: float = 5.0,
-        rotation_default_deg: float = 0.0,
+        max_observation_dim: Optional[int] = 200,
+        phase1_efficiency_bonus_scale: float = 0.0,
+        phase1_progressive_bonus_scale: float = 0.0,
+        phase1_terminal_reward_scale: float = 0.0,
     ):
         """
         Initialize multi-GPU batched environment.
@@ -467,11 +501,6 @@ class MultiGPUBatchedVecEnv(VecEnv if HAS_SB3 else object):
             base_seed: Random seed base
             use_shadow_projection: If True, use fast O(buildings × rays) shadow projection
                                    instead of O(grid_points × rays × triangles) ray-tracing.
-            rotation_enabled: If True, include rotation in the action space
-            rotation_min_deg: Minimum rotation angle in degrees
-            rotation_max_deg: Maximum rotation angle in degrees
-            rotation_step_deg: Rotation step size in degrees
-            rotation_default_deg: Default rotation angle when rotation is disabled
         """
         self.gpu_ids = gpu_ids
         self.envs_per_gpu = envs_per_gpu
@@ -482,51 +511,26 @@ class MultiGPUBatchedVecEnv(VecEnv if HAS_SB3 else object):
         self.max_buildings = max_buildings
         self._base_seed = base_seed
         self.use_shadow_projection = use_shadow_projection
-        self.rotation_enabled = rotation_enabled
-        self.rotation_min_deg = rotation_min_deg
-        self.rotation_max_deg = rotation_max_deg
-        self.rotation_step_deg = rotation_step_deg
-        self.rotation_default_deg = rotation_default_deg
-
-        if self.rotation_enabled and self.use_shadow_projection:
-            print("Rotation enabled - disabling shadow projection for correctness")
-            self.use_shadow_projection = False
+        self.max_observation_dim = max_observation_dim
+        self.phase1_efficiency_bonus_scale = phase1_efficiency_bonus_scale
+        self.phase1_progressive_bonus_scale = phase1_progressive_bonus_scale
+        self.phase1_terminal_reward_scale = phase1_terminal_reward_scale
+        self._cached_action_masks: Optional[np.ndarray] = None
         
-        # Create reference environment to get spaces
-        from rl.env_wrappers import EpisodeMonitorEnv, Phase2MonitorEnv
-        if phase2:
-            ref_env = Phase2MonitorEnv(
-                scene_path=scene_path,
-                max_buildings=max_buildings,
-                deferred_simulation=True,
-                rotation_enabled=rotation_enabled,
-                rotation_min_deg=rotation_min_deg,
-                rotation_max_deg=rotation_max_deg,
-                rotation_step_deg=rotation_step_deg,
-                rotation_default_deg=rotation_default_deg,
-            )
-        else:
-            ref_env = EpisodeMonitorEnv(
-                scene_path=scene_path,
-                deferred_simulation=True,
-                rotation_enabled=rotation_enabled,
-                rotation_min_deg=rotation_min_deg,
-                rotation_max_deg=rotation_max_deg,
-                rotation_step_deg=rotation_step_deg,
-                rotation_default_deg=rotation_default_deg,
-            )
-        ref_env.reset()
+        # Infer spaces from scene metadata (no full env or simulator init).
+        from envs.building_layout_env import infer_env_spaces
+        observation_space, action_space = infer_env_spaces(
+            scene_path=scene_path,
+            phase2=phase2,
+            max_buildings=max_buildings,
+            max_observation_dim=max_observation_dim,
+        )
         
         # VecEnv interface
         if HAS_SB3:
-            observation_space = ref_env.observation_space
-            action_space = ref_env.action_space
             super().__init__(self.num_envs, observation_space, action_space)
         
-        ref_env.close()
-        
         # Create worker processes using 'spawn' for CUDA compatibility
-        import multiprocessing as mp
         ctx = mp.get_context('spawn')
         
         self.parent_conns = []
@@ -550,11 +554,10 @@ class MultiGPUBatchedVecEnv(VecEnv if HAS_SB3 else object):
                     max_buildings,
                     base_seed + env_offset,
                     use_shadow_projection,
-                    rotation_enabled,
-                    rotation_min_deg,
-                    rotation_max_deg,
-                    rotation_step_deg,
-                    rotation_default_deg,
+                    max_observation_dim,
+                    phase1_efficiency_bonus_scale,
+                    phase1_progressive_bonus_scale,
+                    phase1_terminal_reward_scale,
                 ),
                 daemon=True,
             )
@@ -588,16 +591,19 @@ class MultiGPUBatchedVecEnv(VecEnv if HAS_SB3 else object):
         all_rewards = []
         all_dones = []
         all_infos = []
+        all_masks = []
         
         for conn in self.parent_conns:
-            obs, rewards, dones, infos = conn.recv()
+            obs, rewards, dones, infos, masks = conn.recv()
             all_obs.append(obs)
             all_rewards.append(rewards)
             all_dones.append(dones)
             all_infos.extend(infos)
+            all_masks.append(masks)
+        self._cached_action_masks = np.concatenate(all_masks, axis=0)
         
         return (
-            np.concatenate(all_obs, axis=0),
+            _concat_observation_batches(all_obs),
             np.concatenate(all_rewards, axis=0),
             np.concatenate(all_dones, axis=0),
             all_infos,
@@ -614,18 +620,21 @@ class MultiGPUBatchedVecEnv(VecEnv if HAS_SB3 else object):
             conn.send(("reset", None))
         
         all_obs = []
+        all_masks = []
         for conn in self.parent_conns:
-            obs = conn.recv()
+            obs, masks = conn.recv()
             all_obs.append(obs)
+            all_masks.append(masks)
+        self._cached_action_masks = np.concatenate(all_masks, axis=0)
         
-        return np.concatenate(all_obs, axis=0)
+        return _concat_observation_batches(all_obs)
     
     def close(self) -> None:
         """Close all workers."""
         for conn in self.parent_conns:
             try:
                 conn.send(("close", None))
-            except:
+            except Exception:
                 pass
         
         for p in self.processes:
@@ -634,7 +643,16 @@ class MultiGPUBatchedVecEnv(VecEnv if HAS_SB3 else object):
                 p.terminate()
     
     def get_action_masks(self) -> np.ndarray:
-        """Get action masks from all workers."""
+        """
+        Get action masks from all workers.
+        
+        OPTIMIZATION: Masks are coalesced with step/reset - no separate IPC per step.
+        step_wait() and reset() return masks and cache them here. This method returns
+        the cache when valid, avoiding get_masks round-trips during rollout.
+        """
+        if self._cached_action_masks is not None:
+            return self._cached_action_masks
+        perf_start = time.perf_counter()
         for conn in self.parent_conns:
             conn.send(("get_masks", None))
         
@@ -642,8 +660,14 @@ class MultiGPUBatchedVecEnv(VecEnv if HAS_SB3 else object):
         for conn in self.parent_conns:
             masks = conn.recv()
             all_masks.append(masks)
-        
-        return np.concatenate(all_masks, axis=0)
+        self._cached_action_masks = np.concatenate(all_masks, axis=0)
+        if PERF_DEBUG:
+            perf_end = time.perf_counter()
+            print(
+                "[PERF][MultiGPUBatchedVecEnv.get_action_masks] "
+                f"rpc_roundtrip={perf_end - perf_start:.4f}s (cache miss)"
+            )
+        return self._cached_action_masks
     
     def action_masks(self) -> np.ndarray:
         """Alias for get_action_masks() - required by MaskablePPO."""
@@ -676,6 +700,7 @@ class MultiGPUBatchedVecEnv(VecEnv if HAS_SB3 else object):
             conn.send(("set_attr", (attr_name, value, indices)))
         for conn in self.parent_conns:
             conn.recv()  # Wait for completion
+        self._cached_action_masks = None
     
     def env_method(self, method_name: str, *args, indices: Optional[List[int]] = None, **kwargs) -> List[Any]:
         """Call method on environments."""
@@ -696,6 +721,7 @@ class MultiGPUBatchedVecEnv(VecEnv if HAS_SB3 else object):
         
         if indices is not None:
             results = [results[i] for i in indices]
+        self._cached_action_masks = None
         return results
     
     def env_is_wrapped(self, wrapper_class: type, indices: Optional[List[int]] = None) -> List[bool]:
@@ -726,11 +752,10 @@ def _gpu_worker(
     max_buildings: Optional[int],
     seed: int,
     use_shadow_projection: bool = False,
-    rotation_enabled: bool = False,
-    rotation_min_deg: float = -45.0,
-    rotation_max_deg: float = 45.0,
-    rotation_step_deg: float = 5.0,
-    rotation_default_deg: float = 0.0,
+    max_observation_dim: Optional[int] = 200,
+    phase1_efficiency_bonus_scale: float = 0.0,
+    phase1_progressive_bonus_scale: float = 0.0,
+    phase1_terminal_reward_scale: float = 0.0,
 ):
     """
     Worker process that runs BatchedSunlightVecEnv on a single GPU.
@@ -762,11 +787,10 @@ def _gpu_worker(
                     force_cpu=False,
                     scene_path=scene_path,
                     deferred_simulation=True,
-                    rotation_enabled=rotation_enabled,
-                    rotation_min_deg=rotation_min_deg,
-                    rotation_max_deg=rotation_max_deg,
-                    rotation_step_deg=rotation_step_deg,
-                    rotation_default_deg=rotation_default_deg,
+                    max_observation_dim=max_observation_dim,
+                    phase1_efficiency_bonus_scale=phase1_efficiency_bonus_scale,
+                    phase1_progressive_bonus_scale=phase1_progressive_bonus_scale,
+                    phase1_terminal_reward_scale=phase1_terminal_reward_scale,
                 )
             else:
                 env = EpisodeMonitorEnv(
@@ -776,13 +800,11 @@ def _gpu_worker(
                     force_cpu=False,
                     scene_path=scene_path,
                     deferred_simulation=True,
-                    rotation_enabled=rotation_enabled,
-                    rotation_min_deg=rotation_min_deg,
-                    rotation_max_deg=rotation_max_deg,
-                    rotation_step_deg=rotation_step_deg,
-                    rotation_default_deg=rotation_default_deg,
+                    max_observation_dim=max_observation_dim,
+                    phase1_efficiency_bonus_scale=phase1_efficiency_bonus_scale,
+                    phase1_progressive_bonus_scale=phase1_progressive_bonus_scale,
+                    phase1_terminal_reward_scale=phase1_terminal_reward_scale,
                 )
-            env.reset(seed=seed + i)
             envs.append(env)
         
         # Create BatchedSunlightVecEnv
@@ -800,12 +822,14 @@ def _gpu_worker(
             cmd, data = conn.recv()
             
             if cmd == "step":
-                result = vec_env.step(data)
-                conn.send(result)
+                obs, rewards, dones, infos = vec_env.step(data)
+                masks = vec_env.get_action_masks()
+                conn.send((obs, rewards, dones, infos, masks))
             
             elif cmd == "reset":
                 obs = vec_env.reset()
-                conn.send(obs)
+                masks = vec_env.get_action_masks()
+                conn.send((obs, masks))
             
             elif cmd == "get_masks":
                 masks = vec_env.get_action_masks()

@@ -1,0 +1,21 @@
+# Mask Scene 03: L-shaped boundary (top-right notch 200x150)
+# =============================================================================
+# Wider notch than mask_01/02, cutting a 200x150 rectangle from top-right.
+# =============================================================================
+
+name: "mask_scene_03"
+description: "L-shaped boundary — top-right 200x150 corner excluded"
+
+site:
+  width: 400
+  height: 400
+
+boundary:
+  - [0, 0]
+  - [200, 0]
+  - [200, 150]
+  - [400, 150]
+  - [400, 400]
+  - [0, 400]
+
+obstacles: []

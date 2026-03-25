@@ -1,0 +1,20 @@
+# Mask Scene 10: Parallelogram — slanted sides
+# =============================================================================
+# A parallelogram tilted to the right. The left and right edges are both
+# diagonal, creating a uniform shear across the map.
+# =============================================================================
+
+name: "mask_scene_10"
+description: "Parallelogram boundary — uniformly slanted sides"
+
+site:
+  width: 400
+  height: 400
+
+boundary:
+  - [0, 0]
+  - [300, 0]
+  - [400, 400]
+  - [100, 400]
+
+obstacles: []

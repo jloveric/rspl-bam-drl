@@ -1,0 +1,21 @@
+# Mask Scene 02: L-shaped boundary (top-right notch 150x200)
+# =============================================================================
+# Similar to mask_01 but with a taller notch, leaving more area excluded.
+# =============================================================================
+
+name: "mask_scene_02"
+description: "L-shaped boundary — top-right 150x200 corner excluded"
+
+site:
+  width: 400
+  height: 400
+
+boundary:
+  - [0, 0]
+  - [250, 0]
+  - [250, 200]
+  - [400, 200]
+  - [400, 400]
+  - [0, 400]
+
+obstacles: []

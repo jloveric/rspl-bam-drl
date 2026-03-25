@@ -102,14 +102,6 @@ environment:
   # Render mode during training (null = no rendering)
   render_mode: null
 
-  # Optional rotation action (disabled by default)
-  rotation:
-    enabled: false
-    min_deg: -45
-    max_deg: 45
-    step_deg: 5
-    default_deg: 0
-
 # =============================================================================
 # DYNAMIC PENALTY CONFIGURATION
 # For sunlight violations (geometric constraints use action masking)

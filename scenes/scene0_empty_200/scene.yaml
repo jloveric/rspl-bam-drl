@@ -1,0 +1,14 @@
+# Scene 0: Empty Validation Site (200x200)
+# =============================================================================
+# Smaller validation scene for exposing algorithm behavior before scaling back
+# up to the harder 400x400 curriculum.
+# =============================================================================
+
+name: "empty_validation_200"
+description: "Empty 200x200m site for validating early-course learning behavior"
+
+site:
+  width: 200
+  height: 200
+
+obstacles: []

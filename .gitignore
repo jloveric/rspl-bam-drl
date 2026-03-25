@@ -9,6 +9,7 @@ __pycache__/
 dist/
 build/
 *.egg
+.pytest_cache/
 
 # Virtual environments
 venv/
@@ -21,17 +22,22 @@ env/
 *.swp
 *.swo
 .cursor/
-
 # Logs
 logs/
 *.log
-tensorboard.log
 
-# Results and outputs (typically large/generated)
+# Results and outputs (generated/temporary)
 results/
 experiments/
 models/
 test_eval_renders/
+test_eval_renders_real/
+eval_renders/
+demo_results/
+
+# Generated images
+*.png
+!tests/test_scene_render.png
 
 # Jupyter
 .ipynb_checkpoints/

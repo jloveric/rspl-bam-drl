@@ -1,0 +1,21 @@
+# Mask Scene 07: Irregular pentagon — right tapered, bottom-left cut
+# =============================================================================
+# Similar to mask_06 but with the bottom-left corner also trimmed.
+# Both the right side and bottom-left are cut, creating an asymmetric shape.
+# =============================================================================
+
+name: "mask_scene_07"
+description: "Irregular pentagon — right side tapers, bottom-left corner cut"
+
+site:
+  width: 400
+  height: 400
+
+boundary:
+  - [0, 0]
+  - [250, 0]
+  - [400, 250]
+  - [250, 400]
+  - [0, 300]
+
+obstacles: []
