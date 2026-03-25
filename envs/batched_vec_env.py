@@ -21,7 +21,6 @@ from collections import OrderedDict
 # Stable-Baselines3 VecEnv interface
 try:
     from stable_baselines3.common.vec_env.base_vec_env import VecEnv, VecEnvObs, VecEnvStepReturn
-    from stable_baselines3.common.vec_env.util import copy_obs_dict, dict_to_obs, obs_space_info
     HAS_SB3 = True
 except ImportError:
     HAS_SB3 = False
@@ -180,9 +179,44 @@ class BatchedSunlightVecEnv(VecEnv if HAS_SB3 else object):
         else:
             sunlight_grids = self.batched_analyzer.analyze_batched(all_buildings)
         
-        # Phase 4: Distribute results back to environments
+        # Phase 4: Batch-compute sunlight masks on GPU, then distribute
+        ref = self.envs[0]
+        device = self.batched_analyzer.ground_points.device
+
+        # Cache facade indices on first call
+        if not hasattr(self, '_facade_linear_idx_t'):
+            half_depth = 16 // 2
+            half_width = 35 // 2
+            facade_offsets = np.arange(-half_width, half_width, dtype=np.float32)
+            local_y = -(half_depth + 1.0)
+            cx = np.arange(ref.valid_x_min, ref.valid_x_max + 1)
+            cy = np.arange(ref.valid_y_min, ref.valid_y_max + 1)
+            cx_g, cy_g = np.meshgrid(cx, cy)
+            fx = np.rint(cx_g[:, :, np.newaxis] + facade_offsets).astype(np.int64)
+            fy = np.rint(cy_g[:, :, np.newaxis] + local_y).astype(np.int64)
+            fx = np.clip(fx, 0, ref.site_width - 1)
+            fy = np.clip(fy, 0, ref.site_height - 1)
+            linear = fy * ref.site_width + fx  # (num_valid_y, num_valid_x, n_facade)
+            self._facade_linear_idx_t = torch.as_tensor(
+                linear.reshape(-1), dtype=torch.long, device=device
+            )
+            self._n_facade = fx.shape[2]
+
+        grid_t = torch.as_tensor(
+            np.stack(sunlight_grids, axis=0), dtype=torch.float32, device=device
+        )  # (n_envs, H, W)
+        grid_flat = grid_t.reshape(self.num_envs, -1)  # (n_envs, H*W)
+        facade_vals = grid_flat[:, self._facade_linear_idx_t]  # (n_envs, P*F)
+        facade_vals = facade_vals.reshape(self.num_envs, ref.num_positions, self._n_facade)
+        feasible = torch.amin(facade_vals, dim=2) >= ref.min_daylight  # (n_envs, P)
+        feasible_np = feasible.cpu().numpy()
+
         for i, env in enumerate(self.envs):
-            env.apply_batched_simulation_result(sunlight_grids[i])
+            env.sunlight_grid = np.clip(sunlight_grids[i] / 480.0, 0.0, 1.0)
+            env.sunlight_sim_result = {'sunlight_grid': sunlight_grids[i]}
+            mask = np.zeros(env.total_actions, dtype=bool)
+            mask[:env.num_positions] = feasible_np[i]
+            env.sunlight_feasibility_mask = mask
         
         # Phase 5: Finalize step results (compute rewards, masks, observations)
         observations = []

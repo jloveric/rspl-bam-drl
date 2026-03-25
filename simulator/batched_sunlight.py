@@ -15,11 +15,18 @@ Performance:
 - Current (sequential): N environments = N GPU calls, ~1.7 SPS total regardless of N
 - Batched: N environments = 1 GPU call, near-linear scaling with N
 """
+import os
+import time
 import torch
 import numpy as np
 import yaml
 from pathlib import Path
 from typing import List, Tuple, Dict, Any, Optional, TYPE_CHECKING, Union
+
+try:
+    from scipy.spatial import ConvexHull
+except ImportError:
+    ConvexHull = None
 
 if TYPE_CHECKING:
     from utils.scene_loader import Obstacle
@@ -86,6 +93,12 @@ class BatchedSunlightAnalyzer:
         
         # Prepare GPU-friendly flat format for parallel shadow application
         self._prepare_flat_shadow_templates()
+        self._blocked_rays_buffer: Optional[torch.Tensor] = None
+        self._covered_masks_buffer: Optional[torch.Tensor] = None
+        self._building_pack_host: Optional[np.ndarray] = None
+        self._building_pack_capacity: int = 0
+        self._building_state_pack_host: Optional[np.ndarray] = None
+        self._building_state_pack_capacity: int = 0
         
         print(f"BatchedSunlightAnalyzer initialized:")
         print(f"  Environments: {n_envs}")
@@ -349,21 +362,16 @@ class BatchedSunlightAnalyzer:
         Returns:
             hull_vertices: (M, 2) array of hull vertices in CCW order
         """
-        try:
-            from scipy.spatial import ConvexHull
-            if len(points) < 3:
-                return points
-            hull = ConvexHull(points)
-            hull_pts = points[hull.vertices]
-            
-            # Sort vertices by angle from centroid to ensure CCW order
-            centroid = hull_pts.mean(axis=0)
-            angles = np.arctan2(hull_pts[:, 1] - centroid[1], hull_pts[:, 0] - centroid[0])
-            sorted_idx = np.argsort(angles)
-            return hull_pts[sorted_idx]
-        except ImportError:
-            # Fallback to simple gift wrapping
+        if ConvexHull is None:
             return self._gift_wrap_hull(points)
+        if len(points) < 3:
+            return points
+        hull = ConvexHull(points)
+        hull_pts = points[hull.vertices]
+        centroid = hull_pts.mean(axis=0)
+        angles = np.arctan2(hull_pts[:, 1] - centroid[1], hull_pts[:, 0] - centroid[0])
+        sorted_idx = np.argsort(angles)
+        return hull_pts[sorted_idx]
     
     def _gift_wrap_hull(self, points: np.ndarray) -> np.ndarray:
         """Simple gift wrapping convex hull algorithm."""
@@ -602,12 +610,17 @@ class BatchedSunlightAnalyzer:
         Returns:
             blocked_rays: (n_envs, num_points, num_rays) boolean tensor
         """
-        # Initialize output tensor
-        blocked_rays = torch.zeros(
-            (self.n_envs, self.num_points, self.num_rays),
-            dtype=torch.bool,
-            device=self.device
-        )
+        expected_shape = (self.n_envs, self.num_points, self.num_rays)
+        if (
+            self._blocked_rays_buffer is None
+            or self._blocked_rays_buffer.shape != expected_shape
+            or self._blocked_rays_buffer.device != self.ground_points.device
+        ):
+            self._blocked_rays_buffer = torch.zeros(
+                expected_shape, dtype=torch.bool, device=self.device,
+            )
+        blocked_rays = self._blocked_rays_buffer
+        blocked_rays.zero_()
         
         # Early exit if no shadow cells
         if self._total_shadow_cells == 0:
@@ -816,47 +829,70 @@ class BatchedSunlightAnalyzer:
         
         return all_triangles, valid_mask, max_buildings
     
-    def _compute_building_covered_masks(
+    def _pack_building_states_tensor(
         self,
-        all_buildings: List[List[Union[Tuple[int, int], Tuple[int, int, float]]]]
-    ) -> torch.Tensor:
-        """
-        Compute masks of points covered by buildings for each environment.
-        
-        Args:
-            all_buildings: List of building lists per environment
-        
-        Returns:
-            covered_masks: (n_envs, num_points) boolean tensor
-        """
-        n_envs = len(all_buildings)
-        covered_masks = torch.zeros(
-            (n_envs, self.num_points),
-            device=self.device, dtype=torch.bool
-        )
-        
-        half_w = self.building_width / 2
-        half_d = self.building_depth / 2
-        
+        all_buildings: List[List[Union[Tuple[int, int], Tuple[int, int, float]]]],
+    ) -> Tuple[Optional[torch.Tensor], int]:
+        """Pack env ids and centers into a reusable host buffer."""
+        total_buildings = sum(len(buildings) for buildings in all_buildings)
+        if total_buildings == 0:
+            return None, 0
+        if (
+            self._building_state_pack_capacity < total_buildings
+            or self._building_state_pack_host is None
+        ):
+            new_capacity = max(total_buildings, self._building_state_pack_capacity * 2, 64)
+            self._building_state_pack_host = np.empty((new_capacity, 3), dtype=np.float32)
+            self._building_state_pack_capacity = new_capacity
+        cursor = 0
         for env_idx, buildings in enumerate(all_buildings):
             for building in buildings:
-                cx, cy, rotation = self._parse_building(building)
-                rel_x = self.ground_points[:, 0] - cx
-                rel_y = self.ground_points[:, 1] - cy
-                
-                if rotation != 0.0:
-                    rad = torch.deg2rad(torch.tensor(rotation, device=self.device, dtype=self.dtype))
-                    cos_r = torch.cos(rad)
-                    sin_r = torch.sin(rad)
-                    local_x = rel_x * cos_r + rel_y * sin_r
-                    local_y = -rel_x * sin_r + rel_y * cos_r
-                else:
-                    local_x = rel_x
-                    local_y = rel_y
-                
-                inside = (torch.abs(local_x) <= half_w + 1e-6) & (torch.abs(local_y) <= half_d + 1e-6)
-                covered_masks[env_idx] = covered_masks[env_idx] | inside
-        
+                cx, cy, _rotation = self._parse_building(building)
+                self._building_state_pack_host[cursor, 0] = float(env_idx)
+                self._building_state_pack_host[cursor, 1] = cx
+                self._building_state_pack_host[cursor, 2] = cy
+                cursor += 1
+        packed = torch.as_tensor(
+            self._building_state_pack_host[:total_buildings],
+            dtype=self.dtype, device=self.device,
+        )
+        return packed, total_buildings
+
+    def _compute_building_covered_masks(
+        self,
+        all_buildings: List[List[Union[Tuple[int, int], Tuple[int, int, float]]]],
+        out: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Compute masks of points covered by buildings for each environment."""
+        n_envs = len(all_buildings)
+        expected_shape = (n_envs, self.num_points)
+        if out is None:
+            covered_masks = torch.zeros(expected_shape, device=self.device, dtype=torch.bool)
+        else:
+            if out.shape != expected_shape or out.device != self.ground_points.device:
+                covered_masks = torch.zeros(expected_shape, device=self.device, dtype=torch.bool)
+            else:
+                covered_masks = out
+                covered_masks.zero_()
+
+        packed_states, total_buildings = self._pack_building_states_tensor(all_buildings)
+        if packed_states is None:
+            return covered_masks
+
+        half_w = self.building_width / 2
+        half_d = self.building_depth / 2
+        env_indices = packed_states[:, 0].to(torch.long)
+        centers_x = packed_states[:, 1].unsqueeze(1)
+        centers_y = packed_states[:, 2].unsqueeze(1)
+        local_x = self.ground_points[:, 0].unsqueeze(0) - centers_x
+        local_y = self.ground_points[:, 1].unsqueeze(0) - centers_y
+        inside = (torch.abs(local_x) <= half_w + 1e-6) & (torch.abs(local_y) <= half_d + 1e-6)
+
+        for env_idx in range(n_envs):
+            env_buildings = inside[env_indices == env_idx]
+            if env_buildings.numel() > 0:
+                covered_masks[env_idx] = env_buildings.any(dim=0)
+
         return covered_masks
     
     def ray_triangle_intersect_batched(
@@ -1073,19 +1109,16 @@ class BatchedSunlightAnalyzer:
     
     def _results_to_grids(self, results: torch.Tensor) -> List[np.ndarray]:
         """Convert batched results to list of sunlight duration grids."""
-        # results: (n_envs, num_points) ray counts
-        # Convert to duration and reshape to grids
-        
         time_per_ray = self.max_duration / self.num_rays
-        
-        grids = []
-        for env_idx in range(self.n_envs):
-            # Convert ray counts to time
-            time_values = results[env_idx].float() * time_per_ray
-            
-            # Reshape to 2D grid
-            grid = time_values.view(self.grid_size, self.grid_size).T
-            grids.append(grid.cpu().numpy())
+        all_grids = (
+            results.float()
+            .mul(time_per_ray)
+            .view(self.n_envs, self.grid_size, self.grid_size)
+            .permute(0, 2, 1)
+            .contiguous()
+        )
+        all_grids_np = all_grids.cpu().numpy()
+        return [all_grids_np[env_idx] for env_idx in range(self.n_envs)]
         
         return grids
     
@@ -1132,10 +1165,22 @@ class BatchedSunlightAnalyzer:
         """
         assert len(all_buildings) == self.n_envs, \
             f"Expected {self.n_envs} building lists, got {len(all_buildings)}"
+        perf_start = time.perf_counter()
         
         # Step 1: Compute covered masks (points directly under buildings/obstacles)
-        building_covered = self._compute_building_covered_masks(all_buildings)
-        covered_masks = building_covered | self._obstacle_covered_mask.unsqueeze(0)
+        expected_shape = (self.n_envs, self.num_points)
+        if (
+            self._covered_masks_buffer is None
+            or self._covered_masks_buffer.shape != expected_shape
+            or self._covered_masks_buffer.device != self.ground_points.device
+        ):
+            self._covered_masks_buffer = torch.zeros(
+                expected_shape, dtype=torch.bool, device=self.device,
+            )
+        covered_masks = self._compute_building_covered_masks(
+            all_buildings, out=self._covered_masks_buffer,
+        )
+        covered_masks |= self._obstacle_covered_mask.unsqueeze(0)
         
         # Step 2: Apply shadow projection using GPU-parallel method (for buildings)
         blocked_rays = self._apply_shadow_gpu(all_buildings)
@@ -1151,11 +1196,7 @@ class BatchedSunlightAnalyzer:
         visible_counts = (~blocked_rays).sum(dim=2).int()  # (n_envs, num_points)
         
         # Step 5: Zero out covered points (they get 0 sunlight)
-        visible_counts = torch.where(
-            covered_masks,
-            torch.zeros_like(visible_counts),
-            visible_counts
-        )
+        visible_counts[covered_masks] = 0
         
         # Step 6: Convert to sunlight duration grids
         return self._results_to_grids(visible_counts)
@@ -1179,7 +1220,6 @@ class BatchedSunlightAnalyzer:
             max_diff: float - maximum difference in minutes
             stats: dict with detailed comparison statistics
         """
-        import time
         
         # Run ray-tracing algorithm
         start_rt = time.time()

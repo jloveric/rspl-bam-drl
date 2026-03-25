@@ -128,10 +128,10 @@ def test_environment():
     env = BuildingLayoutEnv(use_mock_simulation=True, max_buildings=5)
     obs, info = env.reset()
     print(f"✓ Environment reset (mock mode)")
-    print(f"  - Observation shape: {obs.shape}")
+    obs_shape = obs.shape if hasattr(obs, 'shape') else str(type(obs))
+    print(f"  - Observation shape: {obs_shape}")
     print(f"  - Valid actions: {info['valid_actions_remaining']}")
     
-    # Take a few steps
     for i in range(3):
         action_mask = env.get_action_mask()
         valid_actions = np.where(action_mask)[0]
@@ -152,7 +152,7 @@ def test_environment():
     try:
         obs, info = env.reset()
         print(f"✓ Environment reset (real simulation)")
-        print(f"  - Observation shape: {obs.shape}")
+        print(f"  - Observation shape: {obs.shape if hasattr(obs, 'shape') else type(obs)}")
         print(f"  - Valid actions: {info['valid_actions_remaining']}")
         
         # Take one step

@@ -222,20 +222,12 @@ class BuildingLayoutEnv(gym.Env):
         self.num_valid_y = self.valid_y_max - self.valid_y_min + 1
         self.num_positions = self.num_valid_x * self.num_valid_y
 
-        # Rotation setup
-        self.rotation_angles = self._build_rotation_angles(
-            rotation_min_deg,
-            rotation_max_deg,
-            rotation_step_deg,
-        )
-        self.num_rotations = len(self.rotation_angles)
-        self.rotation_index_map = {
-            self._normalize_rotation_deg(angle): idx
-            for idx, angle in enumerate(self.rotation_angles)
-        }
-        self.default_rotation_index = self._get_rotation_index(rotation_default_deg)
-
-        self.total_actions = self.num_positions * self.num_rotations
+        # Rotation is deprecated — single 0-degree slice only.
+        self.rotation_angles = [0.0]
+        self.num_rotations = 1
+        self.rotation_index_map = {0.0: 0}
+        self.default_rotation_index = 0
+        self.total_actions = self.num_positions
         
         # Dynamic penalty hyperparameters
         self.K = penalty_window_k
@@ -263,11 +255,25 @@ class BuildingLayoutEnv(gym.Env):
             cuda_stream=self.cuda_stream
         )
         
-        # Define observation space: (4, site_height, site_width) normalized to [0, 1]
+        # Observation downsampling for large maps (e.g., 400x400 → 200x200)
+        max_observation_dim = 200
+        max_site_dim = max(self.site_width, self.site_height)
+        if max_site_dim > max_observation_dim:
+            scale = max_observation_dim / max_site_dim
+            self.obs_width = max(1, int(round(self.site_width * scale)))
+            self.obs_height = max(1, int(round(self.site_height * scale)))
+            self._obs_x_idx = np.rint(np.linspace(0, self.site_width - 1, self.obs_width)).astype(np.int32)
+            self._obs_y_idx = np.rint(np.linspace(0, self.site_height - 1, self.obs_height)).astype(np.int32)
+        else:
+            self.obs_width = self.site_width
+            self.obs_height = self.site_height
+            self._obs_x_idx = None
+            self._obs_y_idx = None
+        
         self.observation_space = spaces.Box(
             low=0.0,
             high=1.0,
-            shape=(4, self.site_height, self.site_width),
+            shape=(4, self.obs_height, self.obs_width),
             dtype=np.float32
         )
         
@@ -424,6 +430,8 @@ class BuildingLayoutEnv(gym.Env):
         # Clear building list
         self.buildings = []
         self.step_count = 0
+        self._geometric_mask_cached = None
+        self._cached_valid_mask_2d = None
         
         # Clear invalid action history for dynamic penalty
         self.invalid_history = []
@@ -433,17 +441,20 @@ class BuildingLayoutEnv(gym.Env):
         self.height_grid = np.zeros((self.site_height, self.site_width), dtype=np.float32)
         self.sunlight_grid = np.ones((self.site_height, self.site_width), dtype=np.float32)  # Full sunlight initially
         
-        # Run initial simulation (no buildings) and compute sunlight feasibility
-        # This also includes obstacle shadows in the sunlight grid
+        # Run initial simulation (no buildings) and compute sunlight feasibility.
+        # Skip when no obstacles — 0 buildings + 0 obstacles = full sunlight everywhere.
         if not self.use_mock_simulation and self.simulator is not None:
-            self.sunlight_sim_result = self.simulator.run_simulation([])
-            self.sunlight_feasibility_mask = self._compute_sunlight_feasibility_mask(self.sunlight_sim_result)
-            # Update sunlight_grid with initial simulation results (includes obstacle shadows)
-            try:
-                self.sunlight_grid = self.simulator.get_sunlight_matrix([])
-                self.sunlight_grid = np.clip(self.sunlight_grid / 480.0, 0.0, 1.0)
-            except Exception:
-                pass  # Keep default grid on failure
+            if len(self.scene.obstacles) > 0:
+                self.sunlight_sim_result = self.simulator.run_simulation([])
+                self.sunlight_feasibility_mask = self._compute_sunlight_feasibility_mask(self.sunlight_sim_result)
+                try:
+                    self.sunlight_grid = self.simulator.get_sunlight_matrix([])
+                    self.sunlight_grid = np.clip(self.sunlight_grid / 480.0, 0.0, 1.0)
+                except Exception:
+                    pass
+            else:
+                self.sunlight_sim_result = {'simulate_point': [], 'time': []}
+                self.sunlight_feasibility_mask = np.ones(self.total_actions, dtype=bool)
         elif not self.use_mock_simulation and self.simulator is None:
             # Fallback if simulator failed to initialize
             import sys
@@ -1726,42 +1737,30 @@ class BuildingLayoutEnv(gym.Env):
         return mask
     
     def _get_observation(self) -> np.ndarray:
-        """
-        Construct the observation array.
-        
-        Returns:
-            Observation array of shape (4, site_height, site_width)
-        """
-        observation = np.stack([
+        """Construct the observation array, downsampled if site > obs dims."""
+        layers = (
             self.occupancy_grid,
             self.height_grid,
             self.sunlight_grid,
-            self.valid_mask
-        ], axis=0)
-        
-        return observation.astype(np.float32)
+            self.valid_mask,
+        )
+        if self._obs_x_idx is None:
+            return np.stack(layers, axis=0).astype(np.float32, copy=False)
+        return np.stack(
+            [layer[np.ix_(self._obs_y_idx, self._obs_x_idx)] for layer in layers],
+            axis=0,
+        ).astype(np.float32, copy=False)
     
     def _build_sunlight_grid(self, sim_result: Dict[str, Any]) -> np.ndarray:
-        """
-        Build 2D sunlight duration grid from simulator result.
-        
-        Converts the simulator's list of points and times into a 2D numpy array
-        for efficient vectorized operations. Uses 1m grid.
-        
-        Args:
-            sim_result: Dictionary from simulator containing 'simulate_point' and 'time'
-        
-        Returns:
-            2D array of shape (site_height, site_width) where grid[y, x] = sunlight duration.
-            Default value is 0.0 for cells without data (treated as insufficient sunlight).
-        """
-        # FIX: Default to 0.0 (insufficient sunlight) so unknown positions fail sunlight check
-        # This ensures positions without simulation data are treated as invalid
+        """Build 2D sunlight duration grid from simulator result."""
+        # Fast path: grid already provided (from batched simulation)
+        cached = sim_result.get('sunlight_grid')
+        if isinstance(cached, np.ndarray):
+            return cached.astype(np.float32, copy=False)
+
         grid = np.zeros((self.site_height, self.site_width), dtype=np.float32)
-        
         points = sim_result.get('simulate_point', [])
         times = sim_result.get('time', [])
-        
         for i, pt in enumerate(points):
             if i < len(times):
                 x_idx = int(round(pt[0]))
@@ -1832,45 +1831,69 @@ class BuildingLayoutEnv(gym.Env):
         return feasible.flatten().astype(bool)
     
     def _compute_geometric_mask_1d(self) -> np.ndarray:
-        """
-        Compute a 1D action mask for geometric constraints (vectorized).
-        
-        This mask enforces HARD CONSTRAINTS that CANNOT be violated:
-        - Boundary constraints (buildings must fit within site)
-        - No overlap between buildings
-        - E-W spacing >= building frontage (35m) when side-by-side
-        - N-S spacing >= height × coefficient (64.8m) when stacked
-        
-        Returns:
-            1D boolean array of length total_actions (True = valid action)
-        """
-        if self.rotation_enabled:
-            mask = np.zeros(self.total_actions, dtype=bool)
-            for rotation_idx, rotation_deg in enumerate(self.rotation_angles):
-                base_idx = rotation_idx * self.num_positions
-                for y in range(self.valid_y_min, self.valid_y_max + 1):
-                    row_base = (y - self.valid_y_min) * self.num_valid_x
-                    for x in range(self.valid_x_min, self.valid_x_max + 1):
-                        is_valid, _ = self._check_placement_validity(x, y, rotation_deg)
-                        if is_valid:
-                            position_idx = row_base + (x - self.valid_x_min)
-                            mask[base_idx + position_idx] = True
-            return mask
-        
-        # Use the 2D valid mask and extract the valid region
+        """Compute 1D action mask for geometric constraints."""
         valid_mask_2d = self._compute_valid_mask()
-        
-        # Extract the valid region [valid_y_min:valid_y_max+1, valid_x_min:valid_x_max+1]
         valid_region = valid_mask_2d[self.valid_y_min:self.valid_y_max+1, self.valid_x_min:self.valid_x_max+1]
-        
-        # Flatten in row-major order (y varies slowest, x varies fastest)
-        # This matches position encoding: position_idx = (y - valid_y_min) * num_valid_x + (x - valid_x_min)
         position_mask = valid_region.flatten().astype(bool)
-        
-        # Expand to full action space length, only enabling the default rotation slice
         mask = np.zeros(self.total_actions, dtype=bool)
-        start_idx = self.default_rotation_index * self.num_positions
-        mask[start_idx:start_idx + self.num_positions] = position_mask
+        mask[:self.num_positions] = position_mask
+        self._geometric_mask_cached = mask.copy()
+        self._cached_valid_mask_2d = valid_mask_2d.copy()
+        return mask
+
+    def _invalidate_mask_against_building_2d(
+        self, mask_2d: np.ndarray, ex: int, ey: int,
+    ) -> None:
+        """Incrementally invalidate a 2D mask against one new building (axis-aligned)."""
+        r = MIN_SPACING_CORNER
+
+        # Zone 1+2: overlap + EW spacing
+        min_ew = int(math.ceil(BUILDING_WIDTH + MIN_SPACING_EW))
+        x_min = max(self.valid_x_min, ex - min_ew + 1)
+        x_max = min(self.valid_x_max, ex + min_ew - 1)
+        y_min = max(self.valid_y_min, ey - BUILDING_DEPTH + 1)
+        y_max = min(self.valid_y_max, ey + BUILDING_DEPTH - 1)
+        mask_2d[y_min:y_max+1, x_min:x_max+1] = 0.0
+
+        # Zone 3: NS spacing
+        min_ns = int(math.ceil(BUILDING_DEPTH + MIN_SPACING_NS))
+        y_ns_min = max(self.valid_y_min, ey - min_ns)
+        y_ns_max = min(self.valid_y_max, ey + min_ns)
+        x_ew_min = max(self.valid_x_min, ex - BUILDING_WIDTH + 1)
+        x_ew_max = min(self.valid_x_max, ex + BUILDING_WIDTH - 1)
+        mask_2d[y_ns_min:y_ns_max+1, x_ew_min:x_ew_max+1] = 0.0
+
+        # Zone 4: corner (quarter-circles at 4 corners)
+        corners = [
+            (ex + BUILDING_WIDTH, ey + BUILDING_DEPTH),
+            (ex - BUILDING_WIDTH, ey + BUILDING_DEPTH),
+            (ex + BUILDING_WIDTH, ey - BUILDING_DEPTH),
+            (ex - BUILDING_WIDTH, ey - BUILDING_DEPTH),
+        ]
+        signs = [(1, 1), (-1, 1), (1, -1), (-1, -1)]
+        for (cx, cy), (sx, sy) in zip(corners, signs):
+            for dy in range(r):
+                for dx in range(r):
+                    if dx * dx + dy * dy < r * r:
+                        px, py = cx + sx * dx, cy + sy * dy
+                        if self.valid_x_min <= px <= self.valid_x_max and self.valid_y_min <= py <= self.valid_y_max:
+                            mask_2d[py, px] = 0.0
+
+    def _incremental_geometric_update(self, new_building: Tuple[int, int, float]) -> np.ndarray:
+        """Incrementally update cached geometric mask for one new building."""
+        if self._geometric_mask_cached is None or not hasattr(self, '_cached_valid_mask_2d') or self._cached_valid_mask_2d is None:
+            return self._compute_geometric_mask_1d()
+
+        ex, ey, _rot = new_building
+        self._invalidate_mask_against_building_2d(self._cached_valid_mask_2d, ex, ey)
+
+        valid_region = self._cached_valid_mask_2d[
+            self.valid_y_min:self.valid_y_max+1,
+            self.valid_x_min:self.valid_x_max+1
+        ]
+        mask = np.zeros(self.total_actions, dtype=bool)
+        mask[:self.num_positions] = valid_region.flatten().astype(bool)
+        self._geometric_mask_cached = mask.copy()
         return mask
     
     def get_action_mask(self) -> np.ndarray:
@@ -2031,22 +2054,23 @@ class BuildingLayoutEnv(gym.Env):
         # Decode action
         x, y, rotation_deg = self._action_to_coords(action)
         
-        # Check geometric validity (sunlight check will be done after batched simulation)
-        is_geom_valid, failure_reason = self._check_placement_validity(x, y, rotation_deg)
+        # The action mask already encodes all geometric constraints.
+        # MaskablePPO only selects valid actions, so a mask lookup
+        # replaces the expensive per-building _check_placement_validity.
+        is_geom_valid = bool(self.action_mask_1d[action])
         
         if not is_geom_valid:
             self.invalid_history.append(True)
             self._deferred_placement_valid = False
-            self._deferred_failure_reason = failure_reason
+            self._deferred_failure_reason = 'masked_invalid_action'
         else:
-            # Place building (but don't run simulation yet)
             self._place_building_no_simulation(x, y, rotation_deg)
             self.invalid_history.append(False)
             self._deferred_placement_valid = True
             self._deferred_failure_reason = None
         
-        # Return partial results - actual observation will be computed in finalize_step
-        return self._get_observation(), 0.0, False, False, {'deferred': True}
+        # Observation recomputed in finalize_step; skip construction here.
+        return None, 0.0, False, False, {'deferred': True}
     
     def _place_building_no_simulation(self, x: int, y: int, rotation_deg: float) -> None:
         """
@@ -2076,25 +2100,13 @@ class BuildingLayoutEnv(gym.Env):
         if not self._deferred_step_pending:
             return
         
-        # Store sunlight grid (normalized)
+        # Store sunlight grid (normalized for observation channel)
         self.sunlight_grid = np.clip(sunlight_grid / 480.0, 0.0, 1.0)
         
-        # Build simulation result in the format expected by other methods
-        # Create simulate_point and time lists from the grid
-        simulate_points = []
-        time_values = []
+        # Store raw duration grid for sunlight checks
+        self.sunlight_sim_result = {'sunlight_grid': sunlight_grid}
         
-        for x in range(self.site_width):
-            for y in range(self.site_height):
-                simulate_points.append([float(x), float(y)])
-                time_values.append(float(sunlight_grid[y, x]))
-        
-        self.sunlight_sim_result = {
-            'simulate_point': simulate_points,
-            'time': time_values,
-        }
-        
-        # Update sunlight feasibility mask based on new simulation
+        # Update sunlight feasibility mask directly from grid (no point-list conversion)
         self.sunlight_feasibility_mask = self._compute_sunlight_feasibility_mask(
             self.sunlight_sim_result
         )
@@ -2169,8 +2181,13 @@ class BuildingLayoutEnv(gym.Env):
                     'num_buildings': len(self.buildings),
                 }
         
-        # Update masks
-        geometric_mask = self._compute_geometric_mask_1d()
+        # Update masks — use incremental update when a building was placed.
+        if self._deferred_placement_valid:
+            geometric_mask = self._incremental_geometric_update((x, y, rotation_deg))
+        elif self._geometric_mask_cached is not None:
+            geometric_mask = self._geometric_mask_cached
+        else:
+            geometric_mask = self._compute_geometric_mask_1d()
         self.valid_mask = self._build_valid_mask_from_geometric_mask(geometric_mask)
         self.action_mask_1d = (
             geometric_mask
