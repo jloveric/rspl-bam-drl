@@ -236,7 +236,6 @@ def test_infer_env_spaces_parity(scene_path: str) -> None:
 
     obs_inferred, act_inferred = infer_env_spaces(
         scene_path=scene_path,
-        phase2=False,
     )
     env = EpisodeMonitorEnv(
         scene_path=scene_path,
@@ -247,6 +246,32 @@ def test_infer_env_spaces_parity(scene_path: str) -> None:
     try:
         assert obs_inferred.spaces["spatial"].shape == env.observation_space.spaces["spatial"].shape
         assert obs_inferred.spaces["scalars"].shape == env.observation_space.spaces["scalars"].shape
+        assert act_inferred.n == env.action_space.n
+    finally:
+        env.close()
+
+
+def test_infer_env_spaces_supports_spatial_policy_mode(scene_path: str) -> None:
+    """Space inference should also match the legacy spatial-only policy mode."""
+    from gymnasium import spaces
+    from envs.building_layout_env import infer_env_spaces
+    from rl.env_wrappers import EpisodeMonitorEnv
+
+    obs_inferred, act_inferred = infer_env_spaces(
+        scene_path=scene_path,
+        policy_observation_mode="spatial",
+    )
+    env = EpisodeMonitorEnv(
+        scene_path=scene_path,
+        use_mock_simulation=True,
+        deferred_simulation=True,
+        policy_observation_mode="spatial",
+    )
+    env.reset(seed=52)
+    try:
+        assert isinstance(obs_inferred, spaces.Box)
+        assert isinstance(env.observation_space, spaces.Box)
+        assert obs_inferred.shape == env.observation_space.shape
         assert act_inferred.n == env.action_space.n
     finally:
         env.close()
@@ -313,7 +338,6 @@ def test_multi_gpu_worker_mask_parity(scene_path: str) -> None:
         gpu_ids=[0],
         envs_per_gpu=[1],
         scene_path=scene_path,
-        phase2=False,
         use_shadow_projection=True,
     )
     try:
@@ -346,7 +370,6 @@ def test_multi_gpu_worker_mask_parity_two_gpus(scene_path: str) -> None:
         gpu_ids=[0, 1],
         envs_per_gpu=[2, 2],
         scene_path=scene_path,
-        phase2=False,
         use_shadow_projection=True,
     )
     try:

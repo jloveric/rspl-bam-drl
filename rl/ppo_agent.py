@@ -25,8 +25,11 @@ from stable_baselines3.common.monitor import Monitor
 from stable_baselines3.common.torch_layers import BaseFeaturesExtractor
 
 from envs.building_layout_env import BuildingLayoutEnv
-from rl.networks import CustomCNN, get_feature_extractor
+from rl.networks import get_feature_extractor
+from utils.sb3_compat import ensure_maskable_categorical_simplex_patch
 from utils.visualize import visualize_placement_with_sunlight
+
+ensure_maskable_categorical_simplex_patch()
 
 
 def mask_fn(env: BuildingLayoutEnv) -> np.ndarray:
@@ -277,11 +280,7 @@ class PPOAgent:
         """Get default configuration."""
         return {
             'policy': {
-                'type': 'MultiInputPolicy',
-                'features_extractor': {
-                    'class': 'CustomCNN',
-                    'features_dim': 256,
-                }
+                'type': 'CnnPolicy',
             },
             'ppo': {
                 'learning_rate': 3e-4,
@@ -308,6 +307,7 @@ class PPOAgent:
                 'use_mock_simulation': True,
                 'max_buildings': 10,
                 'render_mode': None,
+                'policy_observation_mode': 'spatial',
             },
             'penalty': {
                 'window_k': 50,       # Window size for invalid_rate calculation
@@ -354,6 +354,10 @@ class PPOAgent:
                 max_buildings=env_config.get('max_buildings', 10),
                 use_mock_simulation=env_config.get('use_mock_simulation', True),
                 render_mode=env_config.get('render_mode', None),
+                policy_observation_mode=env_config.get(
+                    'policy_observation_mode',
+                    'spatial',
+                ),
                 # Dynamic penalty hyperparameters
                 penalty_window_k=penalty_config.get('window_k', 50),
                 penalty_alpha=penalty_config.get('alpha', 1.0),
@@ -398,19 +402,21 @@ class PPOAgent:
         """Get policy keyword arguments from config."""
         policy_config = self.config.get('policy', {})
         features_config = policy_config.get('features_extractor', {})
-        
-        # Get feature extractor class
-        extractor_name = features_config.get('class', 'CustomCNN')
-        extractor_class = get_feature_extractor(extractor_name)
-        features_dim = features_config.get('features_dim', 256)
-        
-        return {
-            'features_extractor_class': extractor_class,
-            'features_extractor_kwargs': {
-                'features_dim': features_dim,
-            },
-            'normalize_images': False,
-        }
+        policy_kwargs = {'normalize_images': False}
+
+        extractor_name = features_config.get('class')
+        if extractor_name:
+            extractor_class = get_feature_extractor(extractor_name)
+            features_dim = features_config.get('features_dim', 256)
+            policy_kwargs.update(
+                {
+                    'features_extractor_class': extractor_class,
+                    'features_extractor_kwargs': {
+                        'features_dim': features_dim,
+                    },
+                }
+            )
+        return policy_kwargs
     
     def _get_ppo_kwargs(self) -> Dict[str, Any]:
         """Get PPO hyperparameters from config."""
@@ -481,12 +487,9 @@ class PPOAgent:
         
         return CallbackList(callbacks)
     
-    def initialize_model(self, pretrained_path: Optional[str] = None) -> None:
+    def initialize_model(self) -> None:
         """
         Initialize the MaskablePPO model with action masking support.
-        
-        Args:
-            pretrained_path: Path to a pretrained model to load (optional)
         """
         if self.env is None:
             n_envs = self.config.get('training', {}).get('n_envs', 4)
@@ -495,34 +498,26 @@ class PPOAgent:
         paths_config = self.config.get('paths', {})
         log_dir = paths_config.get('log_dir', 'outputs/logs/')
         
-        if pretrained_path is not None and os.path.exists(pretrained_path):
-            # Load pretrained model
-            self.model = MaskablePPO.load(
-                pretrained_path,
-                env=self.env,
-                tensorboard_log=log_dir,
-            )
-        else:
-            # Create new model with action masking
-            policy_kwargs = self._get_policy_kwargs()
-            ppo_kwargs = self._get_ppo_kwargs()
-            policy_type = self.config.get('policy', {}).get('type', 'MultiInputPolicy')
-            if (
-                self.env is not None
-                and isinstance(self.env.observation_space, spaces.Dict)
-                and policy_type == 'CnnPolicy'
-            ):
-                policy_type = 'MultiInputPolicy'
-            
-            self.model = MaskablePPO(
-                policy=policy_type,
-                env=self.env,
-                policy_kwargs=policy_kwargs,
-                tensorboard_log=log_dir,
-                verbose=1,
-                seed=self.config.get('training', {}).get('seed', 42),
-                **ppo_kwargs,
-            )
+        # Create new model with action masking.
+        policy_kwargs = self._get_policy_kwargs()
+        ppo_kwargs = self._get_ppo_kwargs()
+        policy_type = self.config.get('policy', {}).get('type', 'CnnPolicy')
+        if (
+            self.env is not None
+            and isinstance(self.env.observation_space, spaces.Dict)
+            and policy_type == 'CnnPolicy'
+        ):
+            policy_type = 'MultiInputPolicy'
+
+        self.model = MaskablePPO(
+            policy=policy_type,
+            env=self.env,
+            policy_kwargs=policy_kwargs,
+            tensorboard_log=log_dir,
+            verbose=1,
+            seed=self.config.get('training', {}).get('seed', 42),
+            **ppo_kwargs,
+        )
     
     def train(
         self,
@@ -700,6 +695,7 @@ class PPOAgent:
         """Clean up environments."""
         if self.env is not None:
             self.env.close()
+            self.env = None
         if self.eval_env is not None:
             self.eval_env.close()
-
+            self.eval_env = None

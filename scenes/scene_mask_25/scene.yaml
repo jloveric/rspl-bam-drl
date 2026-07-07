@@ -1,0 +1,16 @@
+# Mask Scene 25: Centered tall rectangle 175x350
+
+name: "mask_scene_25"
+description: "Centered 175x350 rectangle, narrow east-west and long north-south"
+
+site:
+  width: 400
+  height: 400
+
+boundary:
+  - [112.5, 25]
+  - [287.5, 25]
+  - [287.5, 375]
+  - [112.5, 375]
+
+obstacles: []

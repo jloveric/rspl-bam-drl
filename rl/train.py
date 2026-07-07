@@ -2,22 +2,18 @@
 """
 Production Training Script for Building Layout Optimization.
 
-Two-Phase Training:
-- Phase 1: Find the highest reliably repeatable building count using strict reliability windows
-- Phase 2: Optimize layout quality with fixed building count
+Training Objective:
+- Find the highest reliably repeatable building count using strict reliability windows
 
-TERMINATION CONDITION (Phase 1):
+Termination Condition:
 - Monitor every training episode
 - Track the best building count achieved
 - Stop when the recent reliability window repeatedly reaches the current best building count or higher
-
-TERMINATION CONDITION (Phase 2):
-- Track layout quality score instead of building count
-- Only episodes that reach max_buildings are counted
-- Stop after N episodes without quality improvement
 """
 import os
+import shutil
 import sys
+import tempfile
 import time
 import json
 import math
@@ -26,7 +22,7 @@ import numpy as np
 from collections import deque
 from pathlib import Path
 from datetime import datetime
-from typing import Optional, List, Dict, Any, Tuple
+from typing import Optional, List, Dict, Any, Tuple, Set
 
 # Configure PyTorch CUDA memory allocator to avoid fragmentation
 os.environ.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:True')
@@ -42,17 +38,285 @@ from sb3_contrib.common.wrappers import ActionMasker
 from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv
 from stable_baselines3.common.monitor import Monitor
 from stable_baselines3.common.callbacks import BaseCallback
-from torch.utils.tensorboard import SummaryWriter
 
-from envs.building_layout_env import BuildingLayoutEnv
+from envs.building_layout_env import (
+    BuildingLayoutEnv,
+    POLICY_OBSERVATION_MODE_MULTI_INPUT,
+    POLICY_OBSERVATION_MODE_SPATIAL,
+)
 from envs.batched_vec_env import BatchedSunlightVecEnv, MultiGPUBatchedVecEnv, make_batched_vec_env
 # Import environment wrappers from separate module (required for SubprocVecEnv pickling)
-from rl.env_wrappers import EpisodeMonitorEnv, Phase2MonitorEnv, mask_fn
+from rl.env_wrappers import EpisodeMonitorEnv, mask_fn
 from rl.networks import get_feature_extractor
+from utils.sb3_compat import ensure_maskable_categorical_simplex_patch
 from utils.scene_loader import load_scene
 
 import warnings
 warnings.filterwarnings('ignore')
+
+ensure_maskable_categorical_simplex_patch()
+
+# Training-time layout renders are diagnostic only. Disable expensive sunlight
+# recomputation by default so callback rendering never blocks rollout/update.
+RENDER_TRAINING_SUNLIGHT = os.getenv("BS_RENDER_TRAINING_SUNLIGHT", "0") == "1"
+SMALL_SITE_MAX_DIM = 200
+DEFAULT_FINAL_INFERENCE_EPISODES = 100
+DEFAULT_FINAL_INFERENCE_TOP_K = 10
+POLICY_STACK_AUTO = "auto"
+POLICY_STACK_LEGACY_CNN = "legacy-cnn"
+POLICY_STACK_MULTI_INPUT = "multi-input"
+POLICY_STACK_CHOICES = (
+    POLICY_STACK_AUTO,
+    POLICY_STACK_LEGACY_CNN,
+    POLICY_STACK_MULTI_INPUT,
+)
+ROLLOUT_PROFILES: Dict[str, Dict[str, Any]] = {
+    "local-default": {
+        "n_envs": 18,
+        "n_steps": 32,
+        "batch_size": 256,
+        "description": "Conservative single-node rollout geometry.",
+    },
+    "sample-efficient": {
+        "n_envs": 42,
+        "n_steps": 48,
+        "batch_size": 1008,
+        "description": "March 26 small-site sample-efficient rollout geometry.",
+    },
+    "throughput": {
+        "n_envs": 140,
+        "n_steps": 32,
+        "batch_size": 2240,
+        "description": "High-throughput distributed rollout geometry.",
+    },
+}
+CONTROLLER_DEFAULTS: Dict[str, Dict[str, Any]] = {
+    "local-default": {
+        "curriculum_threshold": 0.7,
+        "early_curriculum_threshold": 0.7,
+        "reliability_window": 50,
+        "early_reliability_window": 50,
+        "description": "Historical train_multicore controller defaults.",
+    },
+    "sample-efficient": {
+        "curriculum_threshold": 0.7,
+        "early_curriculum_threshold": 0.7,
+        "reliability_window": 50,
+        "early_reliability_window": 50,
+        "description": "Historical train_multicore controller defaults.",
+    },
+    "throughput": {
+        "curriculum_threshold": 0.7,
+        "early_curriculum_threshold": 0.7,
+        "reliability_window": 50,
+        "early_reliability_window": 50,
+        "description": "Historical train_multicore controller defaults.",
+    },
+}
+
+
+def _format_signal_name(signal_number: Optional[int]) -> str:
+    """Return a readable signal name for persisted status metadata."""
+    if signal_number is None:
+        return "UNKNOWN"
+    try:
+        return signal.Signals(signal_number).name
+    except ValueError:
+        return f"SIG{signal_number}"
+
+
+def _objective_achieved_from_reason(termination_reason: Optional[str]) -> bool:
+    """Return whether a callback stop reason means the training objective was met."""
+    return termination_reason == "reliability_achieved"
+
+
+def determine_training_outcome(
+    *,
+    interrupted: bool,
+    signal_received: Optional[int],
+    failure: Optional[BaseException],
+    termination_triggered: bool,
+    termination_reason: Optional[str],
+    num_timesteps: int,
+    total_timesteps_target: int,
+) -> Dict[str, Any]:
+    """Classify how the overall training run finished."""
+    if failure is not None:
+        return {
+            "banner_status": "FAILED",
+            "status": "failed",
+            "completion_reason": "exception",
+            "objective_achieved": False,
+            "status_detail": f"{type(failure).__name__}: {failure}",
+        }
+
+    if interrupted:
+        signal_name = _format_signal_name(signal_received)
+        return {
+            "banner_status": "INTERRUPTED",
+            "status": "interrupted",
+            "completion_reason": (
+                "signal_interrupt" if signal_received is not None else "keyboard_interrupt"
+            ),
+            "objective_achieved": False,
+            "status_detail": signal_name,
+        }
+
+    if termination_triggered and _objective_achieved_from_reason(termination_reason):
+        return {
+            "banner_status": "COMPLETE",
+            "status": "completed",
+            "completion_reason": "reliability_achieved",
+            "objective_achieved": True,
+            "status_detail": "Reliability objective achieved",
+        }
+
+    if termination_triggered:
+        return {
+            "banner_status": "STOPPED",
+            "status": "stopped",
+            "completion_reason": termination_reason or "termination_requested",
+            "objective_achieved": False,
+            "status_detail": "Training stopped before reaching the reliability objective",
+        }
+
+    if num_timesteps >= total_timesteps_target:
+        return {
+            "banner_status": "STOPPED",
+            "status": "stopped",
+            "completion_reason": "timestep_budget_reached",
+            "objective_achieved": False,
+            "status_detail": "Configured timestep budget reached before reliability objective",
+        }
+
+    return {
+        "banner_status": "STOPPED",
+        "status": "stopped",
+        "completion_reason": "learn_loop_exited",
+        "objective_achieved": False,
+        "status_detail": "Training loop exited without reaching the reliability objective",
+    }
+
+
+def build_training_summary(
+    callback: "TerminationCallback",
+    *,
+    total_timesteps: int,
+    total_timesteps_target: int,
+    run_status: str,
+    completion_reason: str,
+    objective_achieved: bool,
+    final_best_model_saved: bool,
+    training_time_seconds: Optional[float] = None,
+    status_detail: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Build a normalized training summary for snapshots and final reports."""
+    summary: Dict[str, Any] = {
+        'best_buildings': int(callback.best_buildings),
+        'total_episodes': int(callback.total_episodes),
+        'total_timesteps': int(total_timesteps),
+        'total_timesteps_target': int(total_timesteps_target),
+        'termination_triggered': callback.termination_triggered,
+        'termination_reason': getattr(callback, 'training_stop_reason', None),
+        'final_best_model_saved': bool(final_best_model_saved),
+        'status': run_status,
+        'completion_reason': completion_reason,
+        'objective_achieved': bool(objective_achieved),
+        'curriculum_target': int(callback.curriculum_target),
+        'curriculum_band': int(callback.curriculum_band),
+        'near_target_bonus_scale': float(callback.near_target_bonus_scale),
+        'early_reliability_window': int(callback.early_reliability_window),
+        'early_curriculum_threshold': float(callback.early_curriculum_threshold),
+        'early_curriculum_step': int(callback.early_curriculum_step),
+        'fast_start_target_max': int(callback.fast_start_target_max),
+        'near_frontier_gap': int(callback.near_frontier_gap),
+        'frontier_activation_buildings': int(callback.frontier_activation_buildings),
+        'early_target_lead': int(callback.early_target_lead),
+        'last_curriculum_window': int(callback.last_curriculum_window),
+        'last_training_regime': callback.last_training_regime,
+        'curriculum_mastery_definition': 'strict>=target',
+        'frontier_mastery_definition': 'strict>=best',
+        'last_curriculum_success_pct': float(callback.last_curriculum_success_pct),
+        'last_best_success_pct': float(callback.last_best_success_pct),
+        'last_near_target_curriculum_pct': float(callback.last_near_target_curriculum_pct),
+        'last_near_target_best_pct': float(callback.last_near_target_best_pct),
+        'plateau_rescue_active': bool(callback.plateau_rescue_active),
+        'plateau_rescue_duration': int(callback.plateau_rescue_duration),
+        'plateau_rescue_trigger_episodes': int(callback.plateau_rescue_trigger_episodes),
+        'plateau_rescue_curriculum_success_max': float(
+            callback.plateau_rescue_curriculum_success_max
+        ),
+        'plateau_rescue_near_target_min': float(callback.plateau_rescue_near_target_min),
+        'plateau_rescue_entropy_multiplier': float(
+            callback.plateau_rescue_entropy_multiplier
+        ),
+        'plateau_rescue_replay_candidates': int(callback.plateau_rescue_replay_candidates),
+    }
+    if training_time_seconds is not None:
+        summary['training_time_minutes'] = float(training_time_seconds) / 60.0
+    if status_detail:
+        summary['status_detail'] = status_detail
+    return summary
+
+
+def write_training_summary(save_dir: str, summary: Dict[str, Any]) -> str:
+    """Persist the latest training summary in the standard location."""
+    summary_path = os.path.join(save_dir, "training_summary.json")
+    with open(summary_path, 'w') as f:
+        json.dump(summary, f, indent=2)
+    print(f"Training summary saved: {summary_path}", flush=True)
+    return summary_path
+
+
+def attach_final_inference_summary(
+    training_summary: Dict[str, Any],
+    *,
+    requested_episodes: int,
+    requested_top_k: Optional[int] = None,
+    generated: bool,
+    layout_summary: Optional[Dict[str, Any]] = None,
+    reason: Optional[str] = None,
+    error: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Attach post-training inference metadata to the persisted training summary."""
+    updated_summary = dict(training_summary)
+    updated_summary["final_inference_requested_episodes"] = int(requested_episodes)
+    if requested_top_k is not None:
+        updated_summary["final_inference_requested_top_k"] = int(requested_top_k)
+    updated_summary["final_inference_generated"] = bool(generated)
+
+    if layout_summary is not None:
+        best_layout = layout_summary.get("best_layout") or []
+        updated_summary["final_inference_layout_path"] = layout_summary.get("final_layout_path")
+        updated_summary["final_inference_summary_path"] = layout_summary.get("summary_path")
+        updated_summary["final_inference_best_quality"] = float(
+            layout_summary.get("best_quality", 0.0)
+        )
+        updated_summary["final_inference_best_num_buildings"] = int(
+            layout_summary.get("best_num_buildings", len(best_layout))
+        )
+        updated_summary["final_inference_best_layout_episode"] = int(
+            layout_summary.get("best_layout_episode", 0)
+        )
+        updated_summary["final_inference_best_layout"] = best_layout
+        updated_summary["final_inference_policy_observation_mode"] = layout_summary.get(
+            "policy_observation_mode"
+        )
+        updated_summary["final_inference_top_k"] = int(
+            layout_summary.get("top_k", requested_top_k or 0)
+        )
+        updated_summary["final_inference_ranking_metric"] = layout_summary.get(
+            "ranking_metric"
+        )
+        updated_summary["final_inference_deterministic_policy"] = bool(
+            layout_summary.get("deterministic_policy", True)
+        )
+
+    if reason is not None:
+        updated_summary["final_inference_reason"] = reason
+    if error is not None:
+        updated_summary["final_inference_error"] = error
+    return updated_summary
 
 
 class EnvFactory:
@@ -62,33 +326,32 @@ class EnvFactory:
         self,
         seed,
         use_mock=True,
-        phase2=False,
         max_buildings=None,
         force_cpu=False,
         gpu_id=None,
         scene_path=None,
         max_observation_dim=200,
-        phase1_efficiency_bonus_scale=0.0,
-        phase1_progressive_bonus_scale=0.0,
-        phase1_terminal_reward_scale=0.0,
+        policy_observation_mode=POLICY_OBSERVATION_MODE_MULTI_INPUT,
+        efficiency_bonus_scale=1.0,
+        progressive_bonus_scale=1.0,
+        terminal_reward_scale=1.0,
+        guided_reset_use_shadow_projection: bool = True,
     ):
         self.seed = seed
         self.use_mock = use_mock
-        self.phase2 = phase2
         self.max_buildings = max_buildings
         self.force_cpu = force_cpu
         self.gpu_id = gpu_id
         self.scene_path = scene_path
         self.max_observation_dim = max_observation_dim
-        self.phase1_efficiency_bonus_scale = phase1_efficiency_bonus_scale
-        self.phase1_progressive_bonus_scale = phase1_progressive_bonus_scale
-        self.phase1_terminal_reward_scale = phase1_terminal_reward_scale
+        self.policy_observation_mode = policy_observation_mode
+        self.efficiency_bonus_scale = efficiency_bonus_scale
+        self.progressive_bonus_scale = progressive_bonus_scale
+        self.terminal_reward_scale = terminal_reward_scale
+        self.guided_reset_use_shadow_projection = guided_reset_use_shadow_projection
     
     def __call__(self):
         """Create the environment - called in the worker process."""
-        import os
-        import torch
-        
         # Set CUDA device for this worker BEFORE creating environment
         if self.gpu_id is not None and not self.force_cpu:
             # Use CUDA_VISIBLE_DEVICES to isolate this process to one GPU
@@ -99,36 +362,20 @@ class EnvFactory:
                 torch.cuda.init()
                 torch.cuda.set_device(0)  # Device 0 is now the only visible GPU
         
-        # Import from the separate module (required for SubprocVecEnv pickling)
-        # Classes defined in __main__ can't be pickled with 'spawn' start method
-        from rl.env_wrappers import EpisodeMonitorEnv, Phase2MonitorEnv, mask_fn
-        from sb3_contrib.common.wrappers import ActionMasker
-        from stable_baselines3.common.monitor import Monitor
-        
-        if self.phase2:
-            env = Phase2MonitorEnv(
-                use_mock_simulation=self.use_mock,
-                max_buildings=self.max_buildings,
-                remain_threshold=0.001,
-                force_cpu=self.force_cpu,
-                scene_path=self.scene_path,
-                max_observation_dim=self.max_observation_dim,
-                phase1_efficiency_bonus_scale=self.phase1_efficiency_bonus_scale,
-                phase1_progressive_bonus_scale=self.phase1_progressive_bonus_scale,
-                phase1_terminal_reward_scale=self.phase1_terminal_reward_scale,
-            )
-        else:
-            env = EpisodeMonitorEnv(
-                use_mock_simulation=self.use_mock,
-                max_buildings=None,
-                remain_threshold=0.001,
-                force_cpu=self.force_cpu,
-                scene_path=self.scene_path,
-                max_observation_dim=self.max_observation_dim,
-                phase1_efficiency_bonus_scale=self.phase1_efficiency_bonus_scale,
-                phase1_progressive_bonus_scale=self.phase1_progressive_bonus_scale,
-                phase1_terminal_reward_scale=self.phase1_terminal_reward_scale,
-            )
+        env = EpisodeMonitorEnv(
+            use_mock_simulation=self.use_mock,
+            max_buildings=self.max_buildings,
+            remain_threshold=0.001,
+            force_cpu=self.force_cpu,
+            scene_path=self.scene_path,
+            max_observation_dim=self.max_observation_dim,
+            policy_observation_mode=self.policy_observation_mode,
+            efficiency_bonus_scale=self.efficiency_bonus_scale,
+            progressive_bonus_scale=self.progressive_bonus_scale,
+            terminal_reward_scale=self.terminal_reward_scale,
+            guided_reset_use_shadow_projection=self.guided_reset_use_shadow_projection,
+        )
+        env.prewarm_guided_start_resources()
         env = ActionMasker(env, mask_fn)
         env = Monitor(env)
         env.reset(seed=self.seed)
@@ -138,38 +385,52 @@ class EnvFactory:
 def make_env(
     seed,
     use_mock=True,
-    phase2=False,
     max_buildings=None,
     force_cpu=False,
     gpu_id=None,
     scene_path=None,
     max_observation_dim=200,
-    phase1_efficiency_bonus_scale=0.0,
-    phase1_progressive_bonus_scale=0.0,
-    phase1_terminal_reward_scale=0.0,
+    policy_observation_mode=POLICY_OBSERVATION_MODE_MULTI_INPUT,
+    efficiency_bonus_scale=1.0,
+    progressive_bonus_scale=1.0,
+    terminal_reward_scale=1.0,
+    guided_reset_use_shadow_projection: bool = True,
 ):
     """Create a wrapped environment factory."""
     return EnvFactory(
         seed,
         use_mock,
-        phase2,
         max_buildings,
         force_cpu,
         gpu_id,
         scene_path,
         max_observation_dim,
-        phase1_efficiency_bonus_scale,
-        phase1_progressive_bonus_scale,
-        phase1_terminal_reward_scale,
+        policy_observation_mode,
+        efficiency_bonus_scale,
+        progressive_bonus_scale,
+        terminal_reward_scale,
+        guided_reset_use_shadow_projection,
     )
 
 
-def resolve_policy_kwargs(args: Any) -> Tuple[Dict[str, Any], str, int, Optional[int]]:
-    """Resolve policy architecture, preserving legacy compatibility for model loads."""
+def resolve_policy_stack(args: Any) -> Tuple[str, str]:
+    """Resolve the policy family and the reason used to select it."""
+    requested_stack = getattr(args, "policy_stack", POLICY_STACK_AUTO)
+
+    if requested_stack in (POLICY_STACK_LEGACY_CNN, POLICY_STACK_MULTI_INPUT):
+        return requested_stack, f"requested {requested_stack} policy stack"
+
+    return POLICY_STACK_LEGACY_CNN, "auto-selected legacy CNN stack for fresh training"
+
+
+def resolve_multi_input_policy_kwargs(
+    args: Any,
+) -> Tuple[Dict[str, Any], str, int, Optional[int]]:
+    """Resolve the modern multi-input policy kwargs."""
     feature_extractor_name = args.feature_extractor
     if feature_extractor_name == "auto":
         use_large_scene_fast_policy = False
-        if args.load_model is None and args.scene is not None and args.max_observation_dim > 0:
+        if args.scene is not None and args.max_observation_dim > 0:
             scene = load_scene(args.scene)
             use_large_scene_fast_policy = (
                 max(scene.site_width, scene.site_height) > args.max_observation_dim
@@ -202,6 +463,41 @@ def resolve_policy_kwargs(args: Any) -> Tuple[Dict[str, Any], str, int, Optional
     return policy_kwargs, feature_extractor_name, feature_dim, policy_hidden_dim
 
 
+def resolve_policy_config(
+    args: Any,
+) -> Tuple[str, str, str, Dict[str, Any], str, Optional[int], Optional[int], str]:
+    """Resolve policy class, env observation mode, and policy kwargs."""
+    policy_stack, policy_stack_reason = resolve_policy_stack(args)
+    if policy_stack == POLICY_STACK_LEGACY_CNN:
+        return (
+            policy_stack,
+            "CnnPolicy",
+            POLICY_OBSERVATION_MODE_SPATIAL,
+            {"normalize_images": False},
+            "SB3-NatureCNN",
+            None,
+            None,
+            policy_stack_reason,
+        )
+
+    (
+        policy_kwargs,
+        feature_extractor_name,
+        feature_dim,
+        policy_hidden_dim,
+    ) = resolve_multi_input_policy_kwargs(args)
+    return (
+        policy_stack,
+        "MultiInputPolicy",
+        POLICY_OBSERVATION_MODE_MULTI_INPUT,
+        policy_kwargs,
+        feature_extractor_name,
+        feature_dim,
+        policy_hidden_dim,
+        policy_stack_reason,
+    )
+
+
 class TerminationCallback(BaseCallback):
     """
     Callback that aggregates episode results from all workers and checks termination.
@@ -227,8 +523,17 @@ class TerminationCallback(BaseCallback):
     - Uses atomic writes to prevent corruption
     """
     
-    def __init__(self, save_dir="models", layouts_dir="layouts", save_freq=10000, tb_writer=None, verbose=1,
-                 output_dir=None, is_phase2=False, history_save_freq=500, scene_path=None):
+    def __init__(
+        self,
+        save_dir="models",
+        layouts_dir="layouts",
+        save_freq=10000,
+        tb_writer=None,
+        verbose=1,
+        output_dir=None,
+        history_save_freq=500,
+        scene_path=None,
+    ):
         super().__init__(verbose)
         self.save_dir = save_dir
         self.layouts_dir = layouts_dir
@@ -241,11 +546,11 @@ class TerminationCallback(BaseCallback):
         self._cached_obstacles = None  # Loaded on first use
         self._cached_site_width = 200   # Default, updated when scene is loaded
         self._cached_site_height = 200  # Default, updated when scene is loaded
+        self._cached_scene_mask = None  # Loaded on first use for masked-scene renders
         self._render_simulator = None  # Cached simulator for rendering (to avoid repeated instantiation)
         
         # For incremental episode history saving
         self.output_dir = output_dir
-        self.is_phase2 = is_phase2
         self.history_save_freq = history_save_freq  # Save history every N episodes
         self._last_history_save_episode = 0
         
@@ -253,6 +558,7 @@ class TerminationCallback(BaseCallback):
         self.total_episodes = 0
         self.best_buildings = 0
         self.best_layout = []  # Store actual building positions of best layout
+        self.best_sunlight_grid: Optional[np.ndarray] = None
         self.curriculum_target = 1
         # Use deque with maxlen for automatic memory management (no manual trimming needed)
         self.recent_building_counts = deque(maxlen=200)
@@ -260,11 +566,11 @@ class TerminationCallback(BaseCallback):
         self.termination_triggered = False
         
         # Thresholds (will be set from args)
-        self.reliability_window = 100
-        self.curriculum_threshold = 0.8
+        self.reliability_window = 50
+        self.curriculum_threshold = 0.7
         self.termination_threshold = 0.95
-        self.early_reliability_window = 100
-        self.early_curriculum_threshold = 0.8
+        self.early_reliability_window = 50
+        self.early_curriculum_threshold = 0.7
         self.early_curriculum_step = 1
         self.fast_start_target_max = 0
         self.near_frontier_gap = 0
@@ -272,12 +578,15 @@ class TerminationCallback(BaseCallback):
         self.early_target_lead = 0
         self.curriculum_band = 0
         self.near_target_bonus_scale = 0.0
+        self.controller_default_profile = "local-default"
         self.last_curriculum_success_pct = 0.0
         self.last_best_success_pct = 0.0
         self.last_near_target_curriculum_pct = 0.0
         self.last_near_target_best_pct = 0.0
         self.last_curriculum_window = self.reliability_window
-        self.last_phase1_regime = "standard"
+        self.last_training_regime = "standard"
+        self.final_best_model_saved = False
+        self.training_stop_reason: Optional[str] = None
         
         # Adaptive entropy parameters
         self.base_ent_coef = 0.01  # Will be set from args
@@ -297,6 +606,19 @@ class TerminationCallback(BaseCallback):
         self.frontier_extension_active = False
         self.frontier_extension_target = 0
         self.frontier_extension_started_at_episode = 0
+        self.plateau_rescue_active = False
+        self.plateau_rescue_started_at_episode = 0
+        self.plateau_rescue_target = 0
+        self.plateau_rescue_trigger_episodes = 0
+        self.plateau_rescue_duration = 0
+        self.plateau_rescue_curriculum_success_max = 0.0
+        self.plateau_rescue_near_target_min = 0.0
+        self.plateau_rescue_entropy_multiplier = 1.0
+        self.plateau_rescue_guided_exploration_prob = 0.0
+        self.plateau_rescue_guided_frontier_multiplier = 0.0
+        self.plateau_rescue_reference_similarity_bonus = 0.0
+        self.plateau_rescue_near_target_bonus_scale = 0.0
+        self.plateau_rescue_replay_candidates = 0
         
         # Experience-guided exploration: store successful layouts by building count
         # Key: building count, Value: list of layouts (each layout is list of (x,y) tuples)
@@ -319,7 +641,10 @@ class TerminationCallback(BaseCallback):
 
     def _is_frontier_mastery_active(self) -> bool:
         """Return True once the run has reached the strict frontier stage."""
-        return self.best_buildings >= self.frontier_activation_buildings
+        return (
+            self.frontier_activation_buildings > 0
+            and self.best_buildings >= self.frontier_activation_buildings
+        )
 
     def _get_curriculum_gap(self) -> int:
         """Return how far the current target still lags the discovered best."""
@@ -327,27 +652,51 @@ class TerminationCallback(BaseCallback):
             return 0
         return self.best_buildings - self.curriculum_target
 
-    def _get_phase1_regime(self) -> str:
-        """Legacy algorithm uses a single standard curriculum regime."""
+    def _get_frontier_floor(self) -> int:
+        """Return the curriculum target where frontier mastery should begin."""
+        if self.best_buildings <= 0:
+            return self.curriculum_target
+        return max(self.best_buildings - max(self.near_frontier_gap, 0), 1)
+
+    def _get_training_regime(self) -> str:
+        """Return the current curriculum-control regime."""
+        if self.frontier_extension_active:
+            return "frontier_mastery"
+        if (
+            self._is_frontier_mastery_active()
+            and self.curriculum_target >= self._get_frontier_floor()
+        ):
+            return "frontier_mastery"
+        if self.fast_start_target_max > 0 and self.curriculum_target <= self.fast_start_target_max:
+            return "early_catchup"
         return "standard"
 
     def _get_active_curriculum_window(self) -> int:
-        """Return the standard strict window for curriculum graduation."""
+        """Return the strict window for the active curriculum regime."""
+        if self._get_training_regime() == "early_catchup":
+            return self.early_reliability_window
         return self.reliability_window
 
     def _get_active_curriculum_threshold(self) -> float:
-        """Return the standard strict threshold for curriculum graduation."""
+        """Return the strict threshold for the active curriculum regime."""
+        if self._get_training_regime() == "early_catchup":
+            return self.early_curriculum_threshold
         return self.curriculum_threshold
 
     def _get_active_curriculum_step(self) -> int:
         """Return how many targets can be climbed on the next strict graduation."""
+        if self._get_training_regime() == "early_catchup":
+            return max(self.early_curriculum_step, 1)
         return 1
 
     def _get_curriculum_target_ceiling(self) -> int:
         """Return the highest curriculum target allowed in the current regime."""
-        if self._is_frontier_mastery_active():
+        regime = self._get_training_regime()
+        if regime == "frontier_mastery":
             return max(self.best_buildings, self.curriculum_target)
-        return max(self.best_buildings + self.early_target_lead, self.curriculum_target)
+        if regime == "early_catchup":
+            return max(self.best_buildings + max(self.early_target_lead, 0), self.curriculum_target)
+        return max(self.best_buildings, self.curriculum_target)
 
     def _compute_strict_success_metrics(self, target: int, window_size: int) -> Tuple[float, int]:
         """Compute strict success rate/count for a target over the requested window."""
@@ -475,12 +824,12 @@ class TerminationCallback(BaseCallback):
             print(f"     Attempted path: {graduation_model_path}")
             return False
 
-    def _mark_phase1_complete(
+    def _mark_training_complete(
         self,
         best_success_count: int,
         best_success_pct: float,
     ) -> None:
-        """Freeze Phase 1 at the reliable best count and mark termination."""
+        """Freeze training at the reliable best count and mark termination."""
         if self.termination_triggered:
             return
 
@@ -489,9 +838,10 @@ class TerminationCallback(BaseCallback):
             self.curriculum_target = self.best_buildings
             EpisodeMonitorEnv.curriculum_target = self.curriculum_target
 
+        self.training_stop_reason = "reliability_achieved"
         self.termination_triggered = True
         print(f"\n{'='*70}")
-        print("🏆 PHASE 1 COMPLETE - RELIABILITY ACHIEVED!")
+        print("🏆 TRAINING COMPLETE - RELIABILITY ACHIEVED!")
         print(
             f"   {best_success_count}/{self.reliability_window} episodes "
             f"({best_success_pct*100:.0f}%) reached {self._format_strict_success_label(self.best_buildings)}"
@@ -502,7 +852,7 @@ class TerminationCallback(BaseCallback):
 
     def _is_learning_frontier(self) -> bool:
         """Return True once the curriculum target has truly caught the best known count."""
-        return self._get_phase1_regime() == "frontier_mastery"
+        return self._get_training_regime() == "frontier_mastery"
 
     def _start_frontier_extension(
         self,
@@ -523,11 +873,7 @@ class TerminationCallback(BaseCallback):
             self.curriculum_target = self.best_buildings
             EpisodeMonitorEnv.curriculum_target = self.curriculum_target
             self._sync_curriculum_to_workers(critical=True, verify=True)
-
-        boosted_ent_coef = self.base_ent_coef * self.frontier_entropy_multiplier
-        if boosted_ent_coef > self.current_ent_coef:
-            self.current_ent_coef = boosted_ent_coef
-            self._set_model_entropy(boosted_ent_coef)
+        self._update_entropy_from_state()
 
         print(f"\n{'='*70}")
         print("🔍 FRONTIER EXTENSION STARTED")
@@ -545,6 +891,92 @@ class TerminationCallback(BaseCallback):
         self.frontier_extension_active = False
         self.frontier_extension_target = 0
         self.frontier_extension_started_at_episode = 0
+        self._update_entropy_from_state()
+
+    def _should_activate_plateau_rescue(
+        self,
+        curriculum_success_pct: float,
+        near_target_curriculum_pct: float,
+    ) -> bool:
+        """Return True when the policy looks close to the target but stuck."""
+        if self.plateau_rescue_active or self.frontier_extension_active:
+            return False
+        if self.plateau_rescue_duration <= 0 or self.plateau_rescue_trigger_episodes <= 0:
+            return False
+        if self.curriculum_target <= 1 or self.best_buildings <= 0:
+            return False
+        if self.episodes_since_improvement < self.plateau_rescue_trigger_episodes:
+            return False
+        if self.episodes_since_curriculum_advance < self.plateau_rescue_trigger_episodes:
+            return False
+        if curriculum_success_pct > self.plateau_rescue_curriculum_success_max:
+            return False
+        if near_target_curriculum_pct < self.plateau_rescue_near_target_min:
+            return False
+        return True
+
+    def _start_plateau_rescue(
+        self,
+        curriculum_success_pct: float,
+        near_target_curriculum_pct: float,
+    ) -> bool:
+        """Activate a bounded rescue window to shorten a curriculum plateau."""
+        if not self._should_activate_plateau_rescue(
+            curriculum_success_pct=curriculum_success_pct,
+            near_target_curriculum_pct=near_target_curriculum_pct,
+        ):
+            return False
+
+        self.plateau_rescue_active = True
+        self.plateau_rescue_started_at_episode = self.total_episodes
+        self.plateau_rescue_target = self.curriculum_target
+        rescue_layout_count = len(self._get_active_rescue_layouts())
+        self._update_entropy_from_state()
+        self._sync_curriculum_to_workers(critical=True, verify=True)
+        print(f"\n{'='*70}")
+        print("🧭 PLATEAU RESCUE STARTED")
+        print(
+            f"   Target {self.curriculum_target}: strict {curriculum_success_pct*100:.1f}%, "
+            f"near-target {near_target_curriculum_pct*100:.1f}%"
+        )
+        print(f"   Rescue duration: {self.plateau_rescue_duration} episodes")
+        print(f"   Replay layouts available: {rescue_layout_count}")
+        print(f"{'='*70}\n")
+        return True
+
+    def _stop_plateau_rescue(self, reason: str, *, sync: bool = True) -> None:
+        """Deactivate the active plateau-rescue window and restore baseline controls."""
+        if not self.plateau_rescue_active:
+            return
+
+        self.plateau_rescue_active = False
+        self.plateau_rescue_started_at_episode = 0
+        self.plateau_rescue_target = 0
+        self._update_entropy_from_state()
+        if sync:
+            self._sync_curriculum_to_workers(critical=True, verify=True)
+        print(f"  🧭 Plateau rescue stopped ({reason})")
+
+    def _update_plateau_rescue_state(
+        self,
+        curriculum_success_pct: float,
+        near_target_curriculum_pct: float,
+    ) -> None:
+        """Start or stop plateau rescue as the curriculum state evolves."""
+        if self.plateau_rescue_active:
+            if self.curriculum_target != self.plateau_rescue_target:
+                self._stop_plateau_rescue("curriculum_target_changed")
+                return
+
+            rescue_elapsed = self.total_episodes - self.plateau_rescue_started_at_episode
+            if rescue_elapsed >= self.plateau_rescue_duration:
+                self._stop_plateau_rescue("duration_elapsed")
+                return
+
+        self._start_plateau_rescue(
+            curriculum_success_pct=curriculum_success_pct,
+            near_target_curriculum_pct=near_target_curriculum_pct,
+        )
     
     def _on_step(self) -> bool:
         global _shutdown_event
@@ -552,7 +984,10 @@ class TerminationCallback(BaseCallback):
         # Check for graceful shutdown request from signal handler (thread-safe)
         if _shutdown_event.is_set():
             print("\n⚠️ Shutdown requested - saving state and terminating...")
-            self._save_incremental_history(interrupted=True)
+            self._save_incremental_history(
+                run_status="interrupted",
+                completion_reason="shutdown_requested",
+            )
             self._save_best_model(reason="interrupted")
             return False  # Stop training
         
@@ -570,7 +1005,12 @@ class TerminationCallback(BaseCallback):
                     continue
                 num_buildings = info['episode_buildings']
                 building_positions = info.get('building_positions', [])
-                self._record_episode_result(num_buildings, building_positions)
+                sunlight_grid = info.get('episode_sunlight_grid')
+                self._record_episode_result(
+                    num_buildings,
+                    building_positions,
+                    sunlight_grid=sunlight_grid,
+                )
         
         # Check if we should terminate
         if self.termination_triggered:
@@ -587,7 +1027,10 @@ class TerminationCallback(BaseCallback):
         if (self.output_dir and 
             self.total_episodes > 0 and 
             self.total_episodes - self._last_history_save_episode >= self.history_save_freq):
-            self._save_incremental_history(interrupted=False)
+            self._save_incremental_history(
+                run_status="running",
+                completion_reason="periodic_snapshot",
+            )
             self._last_history_save_episode = self.total_episodes
         
         # Periodic GPU memory cleanup (reduced frequency to avoid performance impact)
@@ -607,14 +1050,28 @@ class TerminationCallback(BaseCallback):
         
         return True
     
-    def _save_incremental_history(self, interrupted: bool = False) -> None:
+    def _save_incremental_history(
+        self,
+        *,
+        run_status: str,
+        completion_reason: str,
+        objective_achieved: Optional[bool] = None,
+    ) -> None:
         """Save episode history incrementally to prevent data loss."""
         if not self.output_dir:
             return
         try:
             save_episode_history(
-                self.output_dir, self, self.is_phase2, 
-                model=self.model, interrupted=interrupted
+                self.output_dir,
+                self,
+                model=self.model,
+                run_status=run_status,
+                completion_reason=completion_reason,
+                objective_achieved=(
+                    _objective_achieved_from_reason(self.training_stop_reason)
+                    if objective_achieved is None
+                    else objective_achieved
+                ),
             )
         except Exception as e:
             print(f"  Warning: Incremental history save failed: {e}")
@@ -628,6 +1085,130 @@ class TerminationCallback(BaseCallback):
         _ = suffix  # intentionally unused: no per-checkpoint files
         if reason.startswith("curriculum_phase_"):
             self._save_latest_curriculum_graduation_model(reason=reason)
+
+    def _get_active_worker_near_target_bonus_scale(self) -> float:
+        """Return the standard near-target scale that should be synced to workers."""
+        if self.plateau_rescue_active and self.plateau_rescue_near_target_bonus_scale > 0.0:
+            return max(self.near_target_bonus_scale, self.plateau_rescue_near_target_bonus_scale)
+        return self.near_target_bonus_scale
+
+    def _get_active_worker_early_near_target_bonus_scale(self) -> float:
+        """Return the early-catchup near-target scale that should be synced to workers."""
+        early_scale = EpisodeMonitorEnv.early_near_target_bonus_scale
+        if self.plateau_rescue_active and self.plateau_rescue_near_target_bonus_scale > 0.0:
+            return max(early_scale, self.plateau_rescue_near_target_bonus_scale)
+        return early_scale
+
+    def _get_active_worker_guided_exploration_prob(self) -> float:
+        """Return the guided-start probability that should be synced to workers."""
+        if (
+            self.plateau_rescue_active
+            and self.plateau_rescue_guided_exploration_prob > 0.0
+        ):
+            return max(
+                EpisodeMonitorEnv.guided_exploration_prob,
+                self.plateau_rescue_guided_exploration_prob,
+            )
+        return EpisodeMonitorEnv.guided_exploration_prob
+
+    def _get_active_worker_early_guided_exploration_prob(self) -> float:
+        """Return the early guided-start probability that should be synced to workers."""
+        early_prob = EpisodeMonitorEnv.early_guided_exploration_prob
+        if (
+            self.plateau_rescue_active
+            and self.plateau_rescue_guided_exploration_prob > 0.0
+        ):
+            return max(early_prob, self.plateau_rescue_guided_exploration_prob)
+        return early_prob
+
+    def _get_active_worker_guided_frontier_multiplier(self) -> float:
+        """Return the frontier guided-start multiplier that should be synced to workers."""
+        if (
+            self.plateau_rescue_active
+            and self.plateau_rescue_guided_frontier_multiplier > 0.0
+        ):
+            return max(
+                EpisodeMonitorEnv.guided_frontier_multiplier,
+                self.plateau_rescue_guided_frontier_multiplier,
+            )
+        return EpisodeMonitorEnv.guided_frontier_multiplier
+
+    def _get_active_worker_reference_similarity_bonus(self) -> float:
+        """Return the similarity-bonus scale that should be synced to workers."""
+        if (
+            self.plateau_rescue_active
+            and self.plateau_rescue_reference_similarity_bonus > 0.0
+        ):
+            return max(
+                EpisodeMonitorEnv.reference_similarity_bonus,
+                self.plateau_rescue_reference_similarity_bonus,
+            )
+        return EpisodeMonitorEnv.reference_similarity_bonus
+
+    def _get_active_worker_early_reference_similarity_bonus(self) -> float:
+        """Return the early similarity-bonus scale that should be synced to workers."""
+        early_bonus = EpisodeMonitorEnv.early_reference_similarity_bonus
+        if (
+            self.plateau_rescue_active
+            and self.plateau_rescue_reference_similarity_bonus > 0.0
+        ):
+            return max(early_bonus, self.plateau_rescue_reference_similarity_bonus)
+        return early_bonus
+
+    def _get_layout_retention_floor(self) -> int:
+        """Return the smallest building count whose layouts should still be cached."""
+        floors: List[int] = []
+        if self.best_buildings > 2:
+            floors.append(self.best_buildings - 2)
+        if self.curriculum_target > 1:
+            floors.append(self._get_band_success_floor(self.curriculum_target))
+        if not floors:
+            return 0
+        return min(floors)
+
+    def _is_rescue_layout_candidate(self, num_buildings: int) -> bool:
+        """Return True when an episode layout is useful for plateau rescue replay."""
+        if num_buildings <= 0:
+            return False
+        if num_buildings == max(self.curriculum_target - 1, 0):
+            return True
+        return self._is_near_target_progress(num_buildings, self.curriculum_target)
+
+    def _get_active_rescue_layouts(self) -> List[List[Tuple[int, int]]]:
+        """Return the near-miss layouts that should be replayable during rescue."""
+        if not self.plateau_rescue_active or self.plateau_rescue_replay_candidates <= 0:
+            return []
+
+        if self.curriculum_target <= 1:
+            return []
+
+        if self.curriculum_band > 0:
+            band_floor = self._get_band_success_floor(self.curriculum_target)
+        else:
+            band_floor = max(self.curriculum_target - 1, 1)
+
+        layouts: List[List[Tuple[int, int]]] = []
+        seen_layouts: Set[Tuple[Tuple[int, int], ...]] = set()
+        for count in range(self.curriculum_target - 1, band_floor - 1, -1):
+            for layout in reversed(self.successful_layouts.get(count, [])):
+                normalized_layout = self._normalize_building_positions(layout)
+                if not normalized_layout:
+                    continue
+                layout_key = tuple(sorted(normalized_layout))
+                if layout_key in seen_layouts:
+                    continue
+                seen_layouts.add(layout_key)
+                layouts.append(list(normalized_layout))
+                if len(layouts) >= self.plateau_rescue_replay_candidates:
+                    return layouts
+        return layouts
+
+    def _get_worker_rescue_layout_payload(self) -> List[List[List[int]]]:
+        """Return a picklable near-miss replay payload for worker sync."""
+        payload: List[List[List[int]]] = []
+        for layout in self._get_active_rescue_layouts():
+            payload.append([[int(x), int(y)] for x, y in layout])
+        return payload
 
     def _get_worker_curriculum_config(self) -> Dict[str, Any]:
         """Build the curriculum/reward config that must be mirrored to workers."""
@@ -650,13 +1231,23 @@ class TerminationCallback(BaseCallback):
             "early_curriculum_excess_bonus": EpisodeMonitorEnv.early_curriculum_excess_bonus,
             "early_curriculum_meet_bonus": EpisodeMonitorEnv.early_curriculum_meet_bonus,
             "early_curriculum_penalty_scale": EpisodeMonitorEnv.early_curriculum_penalty_scale,
-            "near_target_bonus_scale": self.near_target_bonus_scale,
-            "early_near_target_bonus_scale": EpisodeMonitorEnv.early_near_target_bonus_scale,
-            "guided_exploration_prob": EpisodeMonitorEnv.guided_exploration_prob,
-            "early_guided_exploration_prob": EpisodeMonitorEnv.early_guided_exploration_prob,
-            "guided_frontier_multiplier": EpisodeMonitorEnv.guided_frontier_multiplier,
-            "reference_similarity_bonus": EpisodeMonitorEnv.reference_similarity_bonus,
-            "early_reference_similarity_bonus": EpisodeMonitorEnv.early_reference_similarity_bonus,
+            "near_target_bonus_scale": self._get_active_worker_near_target_bonus_scale(),
+            "early_near_target_bonus_scale": (
+                self._get_active_worker_early_near_target_bonus_scale()
+            ),
+            "guided_exploration_prob": self._get_active_worker_guided_exploration_prob(),
+            "early_guided_exploration_prob": (
+                self._get_active_worker_early_guided_exploration_prob()
+            ),
+            "guided_frontier_multiplier": (
+                self._get_active_worker_guided_frontier_multiplier()
+            ),
+            "reference_similarity_bonus": (
+                self._get_active_worker_reference_similarity_bonus()
+            ),
+            "early_reference_similarity_bonus": (
+                self._get_active_worker_early_reference_similarity_bonus()
+            ),
             "min_reference_buildings_for_guided": EpisodeMonitorEnv.min_reference_buildings_for_guided,
             "early_guided_prefix_reserve": EpisodeMonitorEnv.early_guided_prefix_reserve,
             "early_guided_episode_budget": EpisodeMonitorEnv.early_guided_episode_budget,
@@ -664,12 +1255,14 @@ class TerminationCallback(BaseCallback):
                 EpisodeMonitorEnv.early_similarity_placement_budget
             ),
             "early_guidance_decay_floor": EpisodeMonitorEnv.early_guidance_decay_floor,
+            "plateau_rescue_active": self.plateau_rescue_active,
         }
 
     def _verify_worker_curriculum_sync(
         self,
         vec_env: Any,
         sync_config: Dict[str, Any],
+        rescue_layout_payload: Optional[List[List[List[int]]]] = None,
     ) -> None:
         """Confirm that workers received both curriculum state and reward config."""
         synced_values = vec_env.env_method('get_synced_curriculum_state')
@@ -717,6 +1310,19 @@ class TerminationCallback(BaseCallback):
                             f"Config sync verification failed on worker {worker_idx}: "
                             f"{key} expected {expected_value}, got {actual_value}"
                         )
+
+        if rescue_layout_payload is None:
+            return
+
+        rescue_counts = vec_env.env_method('get_rescue_layout_count')
+        expected_count = len(rescue_layout_payload)
+        if rescue_counts and len(rescue_counts) > 0:
+            for worker_idx, rescue_count in enumerate(rescue_counts):
+                if rescue_count != expected_count:
+                    raise ValueError(
+                        f"Rescue layout sync verification failed on worker {worker_idx}: "
+                        f"expected {expected_count}, got {rescue_count}"
+                    )
     
     def _sync_curriculum_to_workers(self, max_retries: int = 3, critical: bool = False, verify: bool = True):
         """
@@ -776,6 +1382,7 @@ class TerminationCallback(BaseCallback):
             EpisodeMonitorEnv.curriculum_target = self.curriculum_target
             EpisodeMonitorEnv.best_buildings = self.best_buildings
             sync_config = self._get_worker_curriculum_config()
+            rescue_layout_payload = self._get_worker_rescue_layout_payload()
             # Also sync instance variables for environments that use them
             # This ensures consistency even if some code paths use instance variables
             try:
@@ -785,8 +1392,13 @@ class TerminationCallback(BaseCallback):
                     self.best_buildings,
                     sync_config,
                 )
+                vec_env.env_method('set_rescue_layouts', rescue_layout_payload)
                 if verify:
-                    self._verify_worker_curriculum_sync(vec_env, sync_config)
+                    self._verify_worker_curriculum_sync(
+                        vec_env,
+                        sync_config,
+                        rescue_layout_payload,
+                    )
             except Exception as e:
                 self._sync_failure_count += 1
                 self._last_sync_error = str(e)
@@ -806,6 +1418,7 @@ class TerminationCallback(BaseCallback):
         for attempt in range(max_retries):
             try:
                 sync_config = self._get_worker_curriculum_config()
+                rescue_layout_payload = self._get_worker_rescue_layout_payload()
                 # Call sync method on all environments
                 # This works for both DummyVecEnv and SubprocVecEnv
                 vec_env.env_method(
@@ -814,10 +1427,15 @@ class TerminationCallback(BaseCallback):
                     self.best_buildings,
                     sync_config,
                 )
+                vec_env.env_method('set_rescue_layouts', rescue_layout_payload)
                 
                 # VERIFICATION: Read back values from ALL workers to confirm sync
                 if verify:
-                    self._verify_worker_curriculum_sync(vec_env, sync_config)
+                    self._verify_worker_curriculum_sync(
+                        vec_env,
+                        sync_config,
+                        rescue_layout_payload,
+                    )
                 
                 # Success - reset failure tracking
                 self._sync_success_count += 1
@@ -872,29 +1490,37 @@ class TerminationCallback(BaseCallback):
             normalized.append((int(x), int(y)))
         return normalized
     
-    def _store_successful_layout(self, num_buildings: int, positions: List[tuple]):
-        """Store a successful layout for experience-guided exploration."""
+    def _store_successful_layout(self, num_buildings: int, positions: List[tuple]) -> bool:
+        """Store a successful or near-miss layout for guided replay."""
         if num_buildings not in self.successful_layouts:
             self.successful_layouts[num_buildings] = []
         
         positions_native = self._normalize_building_positions(positions)
+        if not positions_native:
+            return False
+
+        layout_added = False
         
         # Avoid storing duplicates (check if layout already exists)
         layout_tuple = tuple(sorted(positions_native))
         existing_tuples = [tuple(sorted(l)) for l in self.successful_layouts[num_buildings]]
         if layout_tuple not in existing_tuples:
             self.successful_layouts[num_buildings].append(list(positions_native))
+            layout_added = True
             
             # Keep only the most recent layouts per building count
             if len(self.successful_layouts[num_buildings]) > self.max_stored_layouts:
                 self.successful_layouts[num_buildings].pop(0)
         
-        # Cleanup old layouts that are no longer relevant (more than 2 below best)
+        # Cleanup old layouts that are no longer relevant to either the frontier
+        # or the current curriculum near-target band.
         # This prevents unbounded memory growth
-        if self.best_buildings > 2:
-            keys_to_remove = [k for k in self.successful_layouts.keys() if k < self.best_buildings - 2]
+        retention_floor = self._get_layout_retention_floor()
+        if retention_floor > 0:
+            keys_to_remove = [k for k in self.successful_layouts.keys() if k < retention_floor]
             for k in keys_to_remove:
                 del self.successful_layouts[k]
+        return layout_added
     
     def _broadcast_successful_layout(self, num_buildings: int, positions: List[tuple]):
         """
@@ -939,7 +1565,13 @@ class TerminationCallback(BaseCallback):
             print(f"  ⚠️ Layout broadcast failed: {e}")
             print(f"     Guided exploration will not work for this layout.")
     
-    def _render_best_layout(self, num_buildings: int, episode: int):
+    def _render_best_layout(
+        self,
+        num_buildings: int,
+        episode: int,
+        artifact_stem: Optional[str] = None,
+        title: Optional[str] = None,
+    ) -> None:
         """Render and save the actual best layout that was discovered."""
         # Use the actual stored layout (not a new evaluation episode)
         buildings = self.best_layout
@@ -948,8 +1580,10 @@ class TerminationCallback(BaseCallback):
             print(f"  ⚠️ No layout stored to render")
             return
         
+        artifact_stem = artifact_stem or f"best_{num_buildings}b_ep{episode}"
+
         # Save building positions to JSON FIRST (before render which might fail)
-        json_path = os.path.join(self.layouts_dir, f"best_{num_buildings}b_ep{episode}.json")
+        json_path = os.path.join(self.layouts_dir, f"{artifact_stem}.json")
         positions_native = self._normalize_building_positions(buildings)
         layout_data = {
             'episode': episode,
@@ -971,19 +1605,19 @@ class TerminationCallback(BaseCallback):
             
             # Get obstacles for rendering (cached)
             obstacles = self._get_scene_obstacles()
+            scene_mask = self._get_scene_mask()
             
-            # Use cached simulator to get sunlight data (avoids repeated instantiation)
-            # Force CPU to avoid GPU memory conflicts with training
-            simulator = self._get_render_simulator(obstacles)
-            
-            # Get sunlight grid for visualization
             sunlight_grid = None
-            try:
-                sunlight_matrix = simulator.get_sunlight_matrix(buildings)
-                # Normalize to 0-1 (max 480 minutes from config)
-                sunlight_grid = np.clip(sunlight_matrix / 480.0, 0.0, 1.0)
-            except Exception as e:
-                print(f"  ⚠️ Could not compute sunlight grid: {e}")
+            if self.best_sunlight_grid is not None:
+                sunlight_grid = np.asarray(self.best_sunlight_grid, dtype=np.float32)
+            elif RENDER_TRAINING_SUNLIGHT:
+                try:
+                    simulator = self._get_render_simulator(obstacles)
+                    sunlight_matrix = simulator.get_sunlight_matrix(buildings)
+                    # Normalize to 0-1 (max 480 minutes from config)
+                    sunlight_grid = np.clip(sunlight_matrix / 480.0, 0.0, 1.0)
+                except Exception as e:
+                    print(f"  ⚠️ Could not compute sunlight grid: {e}")
             
             # Compute basic quality metrics
             # Distribution score (quadrant balance)
@@ -1018,14 +1652,15 @@ class TerminationCallback(BaseCallback):
                 pass  # Already saved basic data, quality details are optional
             
             # Save visualization with correct site dimensions
-            save_path = os.path.join(self.layouts_dir, f"best_{num_buildings}b_ep{episode}.png")
+            save_path = os.path.join(self.layouts_dir, f"{artifact_stem}.png")
             visualize_layout_with_quality(
                 buildings=buildings,
                 quality_details=details,
                 sunlight_map=sunlight_grid,
                 obstacles=obstacles,
+                scene_mask=scene_mask,
                 save_path=save_path,
-                title=f'NEW BEST: {len(buildings)} buildings (Episode {episode})',
+                title=title or f'NEW BEST: {len(buildings)} buildings (Episode {episode})',
                 show=False,
                 site_width=self._cached_site_width,
                 site_height=self._cached_site_height,
@@ -1047,13 +1682,26 @@ class TerminationCallback(BaseCallback):
                 self._cached_obstacles = scene.obstacles
                 self._cached_site_width = scene.site_width
                 self._cached_site_height = scene.site_height
+                self._cached_scene_mask = (
+                    scene.get_buildable_mask()
+                    if (scene.has_boundary() or scene.has_cutouts())
+                    else None
+                )
             except Exception as e:
                 print(f"  ⚠️ Could not load scene: {e}")
                 self._cached_obstacles = []
+                self._cached_scene_mask = None
         else:
             self._cached_obstacles = []
+            self._cached_scene_mask = None
         
         return self._cached_obstacles
+
+    def _get_scene_mask(self):
+        """Load and cache the current scene mask for masked-scene renders."""
+        if self._cached_obstacles is None:
+            self._get_scene_obstacles()
+        return self._cached_scene_mask
     
     def _get_render_simulator(self, obstacles):
         """
@@ -1082,37 +1730,62 @@ class TerminationCallback(BaseCallback):
         
         return self._render_simulator
     
+    def _get_entropy_target_multiplier(self) -> float:
+        """Return the strongest entropy multiplier implied by current controller state."""
+        adaptive_multiplier = 1.0
+        if self.episodes_since_improvement > self.entropy_boost_threshold:
+            stuck_ratio = (
+                self.episodes_since_improvement - self.entropy_boost_threshold
+            ) / 1000
+            adaptive_multiplier = 1.0 + min(
+                stuck_ratio,
+                self.max_entropy_multiplier - 1.0,
+            )
+
+        frontier_multiplier = (
+            self.frontier_entropy_multiplier if self.frontier_extension_active else 1.0
+        )
+        rescue_multiplier = (
+            self.plateau_rescue_entropy_multiplier
+            if self.plateau_rescue_active
+            else 1.0
+        )
+        return max(1.0, adaptive_multiplier, frontier_multiplier, rescue_multiplier)
+
+    def _update_entropy_from_state(self, *, log_plateau_boost: bool = False) -> None:
+        """Apply the entropy coefficient implied by adaptive, rescue, and frontier state."""
+        new_ent_coef = self.base_ent_coef * self._get_entropy_target_multiplier()
+        if abs(new_ent_coef - self.current_ent_coef) <= 0.001:
+            return
+
+        old_ent_coef = self.current_ent_coef
+        self.current_ent_coef = new_ent_coef
+        self._set_model_entropy(new_ent_coef)
+
+        if (
+            log_plateau_boost
+            and self.episodes_since_improvement % 500 == 0
+            and new_ent_coef > old_ent_coef
+            and not self.frontier_extension_active
+            and not self.plateau_rescue_active
+        ):
+            print(
+                f"  📈 Entropy boosted: {old_ent_coef:.4f} → {new_ent_coef:.4f} "
+                f"(stuck for {self.episodes_since_improvement} episodes)"
+            )
+        elif new_ent_coef == self.base_ent_coef and old_ent_coef != self.base_ent_coef:
+            print(f"  📉 Entropy reset to base: {self.base_ent_coef:.4f}")
+
+        if self.tb_writer is not None:
+            self.tb_writer.add_scalar('training/entropy_coef', new_ent_coef, self.total_episodes)
+
     def _adapt_entropy(self):
         """Increase entropy when stuck at a plateau to encourage exploration."""
-        if self.episodes_since_improvement > self.entropy_boost_threshold:
-            # Calculate entropy multiplier based on how long we've been stuck
-            stuck_ratio = (self.episodes_since_improvement - self.entropy_boost_threshold) / 1000
-            multiplier = 1.0 + min(stuck_ratio, self.max_entropy_multiplier - 1.0)
-            
-            new_ent_coef = self.base_ent_coef * multiplier
-            
-            # Only update if significant change
-            if abs(new_ent_coef - self.current_ent_coef) > 0.001:
-                self.current_ent_coef = new_ent_coef
-                self._set_model_entropy(new_ent_coef)
-                
-                if self.episodes_since_improvement % 500 == 0:
-                    print(f"  📈 Entropy boosted: {self.base_ent_coef:.4f} → {new_ent_coef:.4f} "
-                          f"(stuck for {self.episodes_since_improvement} episodes)")
-                
-                # Log to TensorBoard
-                if self.tb_writer is not None:
-                    self.tb_writer.add_scalar('training/entropy_coef', new_ent_coef, self.total_episodes)
-    
+        self._update_entropy_from_state(log_plateau_boost=True)
+
     def _reset_entropy(self):
-        """Reset entropy to base value after making progress."""
-        if self.current_ent_coef != self.base_ent_coef:
-            self.current_ent_coef = self.base_ent_coef
-            self._set_model_entropy(self.base_ent_coef)
-            print(f"  📉 Entropy reset to base: {self.base_ent_coef:.4f}")
-            
-            if self.tb_writer is not None:
-                self.tb_writer.add_scalar('training/entropy_coef', self.base_ent_coef, self.total_episodes)
+        """Recompute entropy after progress removes a plateau condition."""
+        self._update_entropy_from_state()
     
     def _set_model_entropy(self, ent_coef: float):
         """
@@ -1147,6 +1820,7 @@ class TerminationCallback(BaseCallback):
         self,
         num_buildings: int,
         building_positions: Optional[List[Tuple[int, int]]] = None,
+        sunlight_grid: Optional[np.ndarray] = None,
     ) -> None:
         """Record episode result and check curriculum-based termination."""
         self.total_episodes += 1
@@ -1165,6 +1839,8 @@ class TerminationCallback(BaseCallback):
             self.best_buildings = num_buildings
             if self.frontier_extension_active and num_buildings > self.frontier_extension_target:
                 self._stop_frontier_extension()
+            if self.plateau_rescue_active:
+                self._stop_plateau_rescue("new_best", sync=False)
             # Store the actual layout that achieved the record
             if building_positions:
                 self.best_layout = self._normalize_building_positions(building_positions)
@@ -1173,6 +1849,10 @@ class TerminationCallback(BaseCallback):
             else:
                 # Log warning if positions missing - helps debug JSON save issues
                 print(f"  ⚠️ Warning: No building positions received for record {num_buildings}")
+            if building_positions and sunlight_grid is not None:
+                self.best_sunlight_grid = np.asarray(sunlight_grid, dtype=np.float32).copy()
+            else:
+                self.best_sunlight_grid = None
             # Update class variable for reward calculation (main process only)
             EpisodeMonitorEnv.best_buildings = num_buildings
             print(f"\n🎯 NEW RECORD! Episode {self.total_episodes}: "
@@ -1213,53 +1893,64 @@ class TerminationCallback(BaseCallback):
         })
         # Note: episode_history now uses deque(maxlen=2000) for automatic trimming
         
-        curriculum_success_pct = 0.0
-        best_success_pct = 0.0
-        curriculum_success_count = 0
-        best_success_count = 0
+        curriculum_window = self._get_active_curriculum_window()
+        curriculum_threshold = self._get_active_curriculum_threshold()
+        curriculum_step = self._get_active_curriculum_step()
+        training_regime = self._get_training_regime()
 
-        if len(self.recent_building_counts) >= self.reliability_window:
-            recent_window = list(self.recent_building_counts)[-self.reliability_window:]
-            curriculum_success_count = sum(
-                1 for count in recent_window if count >= self.curriculum_target
-            )
-            curriculum_success_pct = curriculum_success_count / self.reliability_window
-
-            if self.best_buildings > 0:
-                best_success_count = sum(
-                    1 for count in recent_window if count >= self.best_buildings
-                )
-                best_success_pct = best_success_count / self.reliability_window
+        (
+            curriculum_success_pct,
+            best_success_pct,
+            curriculum_success_count,
+            best_success_count,
+        ) = self._compute_reliability_metrics()
+        (
+            near_target_curriculum_pct,
+            near_target_best_pct,
+            _near_target_curriculum_count,
+            _near_target_best_count,
+        ) = self._compute_near_target_metrics()
 
         self.last_curriculum_success_pct = curriculum_success_pct
         self.last_best_success_pct = best_success_pct
-        self.last_near_target_curriculum_pct = 0.0
-        self.last_near_target_best_pct = 0.0
-        self.last_curriculum_window = self.reliability_window
-        self.last_phase1_regime = "standard"
+        self.last_near_target_curriculum_pct = near_target_curriculum_pct
+        self.last_near_target_best_pct = near_target_best_pct
+        self.last_curriculum_window = curriculum_window
+        self.last_training_regime = training_regime
 
         if (
-            len(self.recent_building_counts) >= self.reliability_window
-            and curriculum_success_pct >= self.curriculum_threshold
+            len(self.recent_building_counts) >= curriculum_window
+            and curriculum_success_pct >= curriculum_threshold
         ):
             old_target = self.curriculum_target
-            self.curriculum_target += 1
-            EpisodeMonitorEnv.curriculum_target = self.curriculum_target
-            print(f"\n📈 CURRICULUM ADVANCED! Episode {self.total_episodes}: "
-                  f"Target {old_target} → {self.curriculum_target} "
-                  f"(achieved {curriculum_success_pct*100:.0f}% success rate over "
-                  f"{self.reliability_window} episodes)")
+            target_ceiling = self._get_curriculum_target_ceiling()
+            proposed_target = self.curriculum_target + curriculum_step
+            new_target = min(proposed_target, target_ceiling)
+            if new_target > self.curriculum_target:
+                if self.plateau_rescue_active:
+                    self._stop_plateau_rescue("curriculum_advanced", sync=False)
+                self.curriculum_target = new_target
+                EpisodeMonitorEnv.curriculum_target = self.curriculum_target
+                print(f"\n📈 CURRICULUM ADVANCED! Episode {self.total_episodes}: "
+                      f"Target {old_target} → {self.curriculum_target} "
+                      f"(achieved {curriculum_success_pct*100:.0f}% success rate over "
+                      f"{curriculum_window} episodes)")
 
-            self._sync_curriculum_to_workers(critical=True, verify=True)
-            self._save_checkpoint(
-                reason=f"curriculum_phase_{old_target}_complete",
-                suffix=f"curriculum_{old_target}to{self.curriculum_target}_ep{self.total_episodes}"
-            )
-            self.episodes_since_improvement = 0
-            self._reset_entropy()
-            self.episodes_since_curriculum_advance = 0
-            self.successes_at_current_target = 0
-            self.curriculum_advanced_at_episode = self.total_episodes
+                self._sync_curriculum_to_workers(critical=True, verify=True)
+                self._save_checkpoint(
+                    reason=f"curriculum_phase_{old_target}_complete",
+                    suffix=f"curriculum_{old_target}to{self.curriculum_target}_ep{self.total_episodes}"
+                )
+                self.episodes_since_improvement = 0
+                self._reset_entropy()
+                self.episodes_since_curriculum_advance = 0
+                self.successes_at_current_target = 0
+                self.curriculum_advanced_at_episode = self.total_episodes
+
+        self._update_plateau_rescue_state(
+            curriculum_success_pct=curriculum_success_pct,
+            near_target_curriculum_pct=near_target_curriculum_pct,
+        )
         
         # =====================================================================
         # CURRICULUM STAGNATION DETECTION
@@ -1269,7 +1960,7 @@ class TerminationCallback(BaseCallback):
         stagnation_detected = False
         if (
             self.episodes_since_curriculum_advance > self.curriculum_grace_period
-            and len(self.recent_building_counts) >= self.reliability_window
+            and len(self.recent_building_counts) >= curriculum_window
         ):
             
             # Check if success rate at current target is extremely low (< 5%)
@@ -1288,7 +1979,8 @@ class TerminationCallback(BaseCallback):
                             print(f"   Target {self.curriculum_target} appears unreachable "
                                   f"(0 strict successes in {self.episodes_since_curriculum_advance} episodes)")
                             print(f"   Rolling back curriculum target to {self.curriculum_target - 1}")
-                            
+                            if self.plateau_rescue_active:
+                                self._stop_plateau_rescue("curriculum_rollback", sync=False)
                             self.curriculum_target -= 1
                             EpisodeMonitorEnv.curriculum_target = self.curriculum_target
                             # Sync curriculum rollback to workers
@@ -1299,6 +1991,9 @@ class TerminationCallback(BaseCallback):
                             print(f"\n⚠️ CURRICULUM STAGNATION AT MINIMUM TARGET!")
                             print(f"   Target 1 has 0% success rate - this is unusual")
                             print(f"   Best achieved: {self.best_buildings} buildings")
+                            self.training_stop_reason = (
+                                "curriculum_stagnation_minimum_target"
+                            )
                             self.termination_triggered = True
                         
                         # Reset stagnation tracking
@@ -1330,14 +2025,21 @@ class TerminationCallback(BaseCallback):
         
         # Log progress every 20 episodes
         if self.total_episodes % 20 == 0:
-            if len(self.recent_building_counts) >= self.reliability_window:
-                stag_info = f", stagnation: {self.episodes_since_curriculum_advance}" if self.episodes_since_curriculum_advance > self.curriculum_grace_period else ""
+            if len(self.recent_building_counts) >= curriculum_window:
+                stag_info = (
+                    f", stagnation: {self.episodes_since_curriculum_advance}"
+                    if self.episodes_since_curriculum_advance > self.curriculum_grace_period
+                    else ""
+                )
+                near_info = f", near: {near_target_curriculum_pct*100:.0f}%"
+                rescue_info = ", rescue: on" if self.plateau_rescue_active else ""
                 print(f"  Episode {self.total_episodes}: {num_buildings} buildings "
                       f"(target: {self.curriculum_target}, curriculum: {curriculum_success_pct*100:.0f}%, "
-                      f"best: {self.best_buildings}, best_rate: {best_success_pct*100:.0f}%{stag_info})")
+                      f"best: {self.best_buildings}, best_rate: {best_success_pct*100:.0f}%"
+                      f"{near_info}{stag_info}{rescue_info})")
             else:
                 print(f"  Episode {self.total_episodes}: {num_buildings} buildings "
-                      f"(target: {self.curriculum_target}, collecting: {len(self.recent_building_counts)}/{self.reliability_window})")
+                      f"(target: {self.curriculum_target}, collecting: {len(self.recent_building_counts)}/{curriculum_window})")
         
         # TensorBoard logging
         if self.tb_writer is not None:
@@ -1349,14 +2051,47 @@ class TerminationCallback(BaseCallback):
                 self.tb_writer.add_scalar('buildings/mean_100', np.mean(self.recent_building_counts), ep)
             self.tb_writer.add_scalar('progress/curriculum_pct', curriculum_success_pct * 100, ep)
             self.tb_writer.add_scalar('progress/best_pct', best_success_pct * 100, ep)
+            self.tb_writer.add_scalar(
+                'progress/near_target_curriculum_pct',
+                near_target_curriculum_pct * 100,
+                ep,
+            )
+            self.tb_writer.add_scalar(
+                'progress/near_target_best_pct',
+                near_target_best_pct * 100,
+                ep,
+            )
             self.tb_writer.add_scalar('progress/curriculum_stagnation', self.episodes_since_curriculum_advance, ep)
+            self.tb_writer.add_scalar(
+                'training/plateau_rescue_active',
+                float(self.plateau_rescue_active),
+                ep,
+            )
+
+        # Frontier extension check: once the reliable frontier has been held for the
+        # requested extra episodes, training can finish at that frontier.
+        if self.frontier_extension_active:
+            frontier_elapsed = self.total_episodes - self.frontier_extension_started_at_episode
+            if frontier_elapsed >= self.frontier_extra_episodes:
+                self._stop_frontier_extension()
+                self._mark_training_complete(
+                    best_success_count=best_success_count,
+                    best_success_pct=best_success_pct,
+                )
+                return
+            return
 
         # Termination check (standard reliability-based).
         if (
             len(self.recent_building_counts) >= self.reliability_window
             and best_success_pct >= self.termination_threshold
         ):
-            self._mark_phase1_complete(
+            if self._start_frontier_extension(
+                best_success_count=best_success_count,
+                best_success_pct=best_success_pct,
+            ):
+                return
+            self._mark_training_complete(
                 best_success_count=best_success_count,
                 best_success_pct=best_success_pct,
             )
@@ -1366,380 +2101,57 @@ class TerminationCallback(BaseCallback):
     def _on_training_end(self) -> None:
         """Save summary and best model when training ends."""
         best_model_path = os.path.join(self.save_dir, "best_model.zip")
-        self.model.save(best_model_path)
-        print(f"Best model saved: {best_model_path}")
-        
-        summary = {
-            'best_buildings': int(self.best_buildings),
-            'total_episodes': int(self.total_episodes),
-            'total_timesteps': int(self.num_timesteps),
-            'termination_triggered': self.termination_triggered,
-            'curriculum_target': int(self.curriculum_target),
-            'curriculum_band': int(self.curriculum_band),
-            'near_target_bonus_scale': float(self.near_target_bonus_scale),
-            'early_reliability_window': int(self.early_reliability_window),
-            'early_curriculum_threshold': float(self.early_curriculum_threshold),
-            'early_curriculum_step': int(self.early_curriculum_step),
-            'fast_start_target_max': int(self.fast_start_target_max),
-            'near_frontier_gap': int(self.near_frontier_gap),
-            'frontier_activation_buildings': int(self.frontier_activation_buildings),
-            'early_target_lead': int(self.early_target_lead),
-            'last_curriculum_window': int(self.last_curriculum_window),
-            'last_phase1_regime': self.last_phase1_regime,
-            'curriculum_mastery_definition': 'strict>=target',
-            'frontier_mastery_definition': 'strict>=best',
-            'last_curriculum_success_pct': float(self.last_curriculum_success_pct),
-            'last_best_success_pct': float(self.last_best_success_pct),
-            'last_near_target_curriculum_pct': float(self.last_near_target_curriculum_pct),
-            'last_near_target_best_pct': float(self.last_near_target_best_pct),
-        }
-        
-        summary_path = os.path.join(self.save_dir, "training_summary.json")
-        with open(summary_path, 'w') as f:
-            json.dump(summary, f, indent=2)
-        
-        print(f"Training summary saved: {summary_path}")
-
-
-class Phase2TerminationCallback(BaseCallback):
-    """
-    Callback for Phase 2 training that tracks layout quality.
-    Terminates when quality stops improving.
-    
-    Properly handles SubprocVecEnv by reading episode data from info dicts
-    instead of relying on class variables (which don't sync across processes).
-    
-    Incremental Saving:
-    - Periodically saves episode history to prevent data loss on interruption
-    - Uses atomic writes to prevent corruption
-    """
-    
-    def __init__(self, save_dir="models", layouts_dir="layouts", save_freq=10000, tb_writer=None, verbose=1,
-                 output_dir=None, is_phase2=True, history_save_freq=500, scene_path=None):
-        super().__init__(verbose)
-        self.save_dir = save_dir
-        self.layouts_dir = layouts_dir
-        self.save_freq = save_freq
-        self.tb_writer = tb_writer
-        self.last_saved_quality = 0.0
-        
-        # Scene configuration for obstacle rendering and site dimensions
-        self.scene_path = scene_path
-        self._cached_obstacles = None  # Loaded on first use
-        self._cached_site_width = 200   # Default, updated when scene is loaded
-        self._cached_site_height = 200  # Default, updated when scene is loaded
-        self._render_simulator = None  # Cached simulator for rendering
-        
-        # For incremental episode history saving
-        self.output_dir = output_dir
-        self.is_phase2 = is_phase2
-        self.history_save_freq = history_save_freq
-        self._last_history_save_episode = 0
-        
-        # Centralized tracking (main process only) - replaces class variables
-        self.best_quality = 0.0
-        self.best_layout = []
-        self.best_quality_details = {}
-        self.total_episodes = 0
-        self.completed_episodes = 0
-        self.consecutive_no_improvement = 0
-        self.episodes_since_last_best = 0
-        self.termination_triggered = False
-        self.patience = 100  # Will be set from Phase2MonitorEnv
-        self.max_buildings_target = 10  # Will be set from Phase2MonitorEnv
-        self.max_total_episodes = 10000  # Will be set from Phase2MonitorEnv
-        
-        os.makedirs(save_dir, exist_ok=True)
-        os.makedirs(layouts_dir, exist_ok=True)
-
-    def _save_best_model(self, reason: str) -> bool:
-        """Persist only a single best-model artifact (overwrite in place)."""
-        best_model_path = os.path.join(self.save_dir, "best_model.zip")
-        try:
-            os.makedirs(self.save_dir, exist_ok=True)
-            self.model.save(best_model_path)
-            print(f"  💾 Best model saved ({reason}): {best_model_path}")
-            return True
-        except Exception as e:
-            print(f"  ❌ BEST MODEL SAVE FAILED ({reason}): {e}")
-            print(f"     Attempted path: {best_model_path}")
-            return False
-    
-    def _on_step(self) -> bool:
-        global _shutdown_event
-        
-        # Check for graceful shutdown request from signal handler (thread-safe)
-        if _shutdown_event.is_set():
-            print("\n⚠️ Shutdown requested - saving state and terminating...")
-            self._save_incremental_history(interrupted=True)
-            self._save_best_model(reason="interrupted")
-            return False  # Stop training
-        
-        # Process episode completions from all environments
-        infos = self.locals.get('infos', [])
-        
-        for info in infos:
-            if info.get('phase2_episode_complete', False):
-                self._record_episode_result(info)
-        
-        # Check if we should terminate
-        if self.termination_triggered:
-            self._save_best_model(reason="termination")
-            
-            # Save best layout
-            self._save_best_layout()
-            return False  # Stop training
-        
-        # Periodically save best model (as backup)
-        if self.n_calls % self.save_freq == 0:
-            if self.best_quality > 0:
-                self._save_best_model(reason="periodic_backup")
-        
-        # INCREMENTAL HISTORY SAVE: Save episode history periodically to prevent data loss
-        if (self.output_dir and 
-            self.total_episodes > 0 and 
-            self.total_episodes - self._last_history_save_episode >= self.history_save_freq):
-            self._save_incremental_history(interrupted=False)
-            self._last_history_save_episode = self.total_episodes
-        
-        return True  # Continue training
-    
-    def _save_incremental_history(self, interrupted: bool = False):
-        """Save episode history incrementally to prevent data loss."""
-        if not self.output_dir:
-            return
-        try:
-            save_episode_history(
-                self.output_dir, self, self.is_phase2, 
-                model=self.model, interrupted=interrupted
+        best_model_saved = self._save_best_model("training_end")
+        self.final_best_model_saved = bool(best_model_saved)
+        if not best_model_saved and os.path.exists(best_model_path):
+            print(
+                "  ⚠️ Final best-model save failed during training shutdown, "
+                f"keeping the previously saved checkpoint: {best_model_path}"
             )
-        except Exception as e:
-            print(f"  Warning: Incremental history save failed: {e}")
-    
-    def _record_episode_result(self, info: dict):
-        """Record episode result from info dict (works with SubprocVecEnv)."""
-        self.total_episodes += 1
-        self.episodes_since_last_best += 1
-        
-        # Only process episodes that reached max_buildings
-        if not info.get('phase2_reached_max', False):
-            return
-        
-        self.completed_episodes += 1
-        quality = info.get('phase2_quality', 0.0)
-        details = info.get('phase2_details', {})
-        layout = info.get('phase2_layout', [])
-        
-        if quality > self.best_quality:
-            # New best quality!
-            old_best = self.best_quality
-            self.best_quality = quality
-            # Explicit type conversion to native Python types
-            self.best_layout = [
-                (int(pos[0]), int(pos[1]))
-                for pos in layout
-            ]
-            self.best_quality_details = dict(details)
-            self.consecutive_no_improvement = 0
-            self.episodes_since_last_best = 0
-            
-            print(f"\n🎯 NEW BEST QUALITY! Episode {self.total_episodes}: "
-                  f"Quality={quality:.4f} (was {old_best:.4f})")
-            print(f"   Sunlight: {details.get('sunlight_score', 0):.4f}, "
-                  f"Distribution: {details.get('distribution_score', 0):.4f}")
-            
-            self._save_best_model(reason="new_best_quality")
-            
-            # Save best layout JSON
-            self._save_best_layout()
-            
-            # Render and save the best layout visualization
-            self._render_best_layout(quality, self.total_episodes)
-        else:
-            self.consecutive_no_improvement += 1
-            
-            # Log every 10 completed episodes without improvement
-            if self.consecutive_no_improvement % 10 == 0:
-                print(f"  Episode {self.total_episodes}: Quality={quality:.4f} "
-                      f"(best: {self.best_quality:.4f}, "
-                      f"no improvement: {self.consecutive_no_improvement}/{self.patience})")
-        
-        # TensorBoard logging
-        if self.tb_writer is not None:
-            ep = self.completed_episodes
-            self.tb_writer.add_scalar('quality/per_episode', quality, ep)
-            self.tb_writer.add_scalar('quality/best', self.best_quality, ep)
-            self.tb_writer.add_scalar('quality/sunlight', details.get('sunlight_score', 0), ep)
-            self.tb_writer.add_scalar('quality/distribution', details.get('distribution_score', 0), ep)
-            self.tb_writer.add_scalar('progress/no_improvement', self.consecutive_no_improvement, ep)
-            self.tb_writer.add_scalar('progress/total_episodes', self.total_episodes, ep)
-        
-        # Check termination conditions
-        termination_reason = None
-        
-        if self.consecutive_no_improvement >= self.patience:
-            termination_reason = "patience_exhausted"
-        elif self.total_episodes >= self.max_total_episodes:
-            termination_reason = "max_episodes_reached"
-        elif self.episodes_since_last_best >= self.patience * 10:
-            termination_reason = "no_progress"
-        
-        if termination_reason and not self.termination_triggered:
-            self.termination_triggered = True
-            print(f"\n{'='*70}")
-            print(f"🛑 PHASE 2 TERMINATION: {termination_reason}")
-            print(f"   Best quality: {self.best_quality:.4f}")
-            print(f"   Completed episodes: {self.completed_episodes}")
-            print(f"   Total episodes: {self.total_episodes}")
-            print(f"{'='*70}\n")
-    
-    def _save_best_layout(self):
-        """Save the best layout to JSON."""
-        layout_path = os.path.join(self.save_dir, "..", "best_layout.json")
-        # Convert numpy int64 to Python int for JSON serialization
-        buildings_native = [
-            (int(x), int(y))
-            for x, y in self.best_layout
-        ]
-        details_native = {k: float(v) if isinstance(v, (np.floating, float)) else int(v) if isinstance(v, (np.integer, int)) else v 
-                          for k, v in self.best_quality_details.items()}
-        layout_data = {
-            'buildings': buildings_native,
-            'quality': float(self.best_quality),
-            'details': details_native,
-            'num_buildings': len(self.best_layout),
-        }
-        with open(layout_path, 'w') as f:
-            json.dump(layout_data, f, indent=2)
-        
-        # Also save JSON alongside PNG
-        json_path = os.path.join(self.layouts_dir, f"best_layout.json")
-        with open(json_path, 'w') as f:
-            json.dump(layout_data, f, indent=2)
-    
-    def _render_best_layout(self, quality: float, episode: int):
-        """Render and save the best layout discovered."""
-        try:
-            from utils.visualize import visualize_layout_with_quality
-            
-            buildings = self.best_layout
-            details = self.best_quality_details
-            
-            if not buildings:
-                print(f"  ⚠️ No layout stored to render")
-                return
-            
-            # Get obstacles for rendering (cached)
-            obstacles = self._get_scene_obstacles()
-            
-            # Get sunlight grid for visualization using cached simulator
-            sunlight_grid = None
-            try:
-                simulator = self._get_render_simulator(obstacles)
-                sunlight_matrix = simulator.get_sunlight_matrix(buildings)
-                # Normalize to 0-1 (max 480 minutes from config)
-                sunlight_grid = np.clip(sunlight_matrix / 480.0, 0.0, 1.0)
-            except Exception as e:
-                print(f"  ⚠️ Could not compute sunlight grid: {e}")
-            
-            # Save visualization with correct site dimensions
-            save_path = os.path.join(self.layouts_dir, f"best_q{quality:.4f}_ep{episode}.png")
-            visualize_layout_with_quality(
-                buildings=buildings,
-                quality_details=details,
-                sunlight_map=sunlight_grid,
-                obstacles=obstacles,
-                save_path=save_path,
-                title=f'NEW BEST: Quality={quality:.4f} ({len(buildings)} buildings, Episode {episode})',
-                show=False,
-                site_width=self._cached_site_width,
-                site_height=self._cached_site_height,
+
+        summary = build_training_summary(
+            self,
+            total_timesteps=int(self.num_timesteps),
+            total_timesteps_target=int(
+                getattr(self, "total_timesteps_target", self.num_timesteps)
+            ),
+            run_status=(
+                "completed"
+                if _objective_achieved_from_reason(self.training_stop_reason)
+                else ("stopped" if self.termination_triggered else "running")
+            ),
+            completion_reason=(
+                self.training_stop_reason or "termination_requested"
+                if self.termination_triggered
+                else "learn_chunk_end"
+            ),
+            objective_achieved=_objective_achieved_from_reason(
+                self.training_stop_reason
+            ),
+            final_best_model_saved=bool(best_model_saved),
+        )
+        write_training_summary(self.save_dir, summary)
+        if self.best_layout:
+            self._render_best_layout(
+                self.best_buildings,
+                self.total_episodes,
+                artifact_stem="final_best_layout",
+                title=f"FINAL BEST: {self.best_buildings} buildings",
             )
-            print(f"  🎨 Layout rendered: {save_path}")
-            
-        except Exception as e:
-            print(f"  ⚠️ Failed to render layout: {e}")
-    
-    def _get_render_simulator(self, obstacles):
-        """
-        Get or create a cached simulator for rendering.
-        
-        Avoids creating a new SunlightSimulator instance each time
-        _render_best_layout is called, which saves time loading
-        ray directions and GPU initialization.
-        """
-        # Check if we need to create or recreate the simulator
-        if self._render_simulator is None:
-            from envs.sunlight_wrapper import SunlightSimulator
-            self._render_simulator = SunlightSimulator(
-                force_cpu=True, obstacles=obstacles,
-                site_width=self._cached_site_width,
-                site_height=self._cached_site_height
-            )
-        elif obstacles != self._cached_obstacles:
-            # Obstacles changed - recreate simulator with new obstacles
-            from envs.sunlight_wrapper import SunlightSimulator
-            self._render_simulator = SunlightSimulator(
-                force_cpu=True, obstacles=obstacles,
-                site_width=self._cached_site_width,
-                site_height=self._cached_site_height
-            )
-        
-        return self._render_simulator
-    
-    def _get_scene_obstacles(self):
-        """Load and cache obstacles and site dimensions from scene file."""
-        if self._cached_obstacles is not None:
-            return self._cached_obstacles
-        
-        if self.scene_path:
-            try:
-                from utils.scene_loader import load_scene
-                scene = load_scene(self.scene_path)
-                self._cached_obstacles = scene.obstacles
-                self._cached_site_width = scene.site_width
-                self._cached_site_height = scene.site_height
-            except Exception as e:
-                print(f"  ⚠️ Could not load scene: {e}")
-                self._cached_obstacles = []
-        else:
-            self._cached_obstacles = []
-        
-        return self._cached_obstacles
-    
-    def _on_training_end(self):
-        """Save summary when training ends."""
-        # Convert numpy types to native Python types for JSON serialization
-        buildings_native = [
-            (int(x), int(y))
-            for x, y in self.best_layout
-        ]
-        details_native = {k: float(v) if isinstance(v, (np.floating, float)) else int(v) if isinstance(v, (np.integer, int)) else v 
-                          for k, v in self.best_quality_details.items()}
-        summary = {
-            'phase': 2,
-            'best_quality': float(self.best_quality),
-            'best_quality_details': details_native,
-            'best_layout': buildings_native,
-            'total_episodes': int(self.total_episodes),
-            'completed_episodes': int(self.completed_episodes),
-            'total_timesteps': int(self.num_timesteps),
-            'termination_triggered': self.termination_triggered,
-            'patience': int(self.patience),
-            'max_buildings': int(self.max_buildings_target)
-        }
-        
-        summary_path = os.path.join(self.save_dir, "training_summary.json")
-        with open(summary_path, 'w') as f:
-            json.dump(summary, f, indent=2)
-        
-        # Save best layout
-        self._save_best_layout()
-        
-        print(f"\nPhase 2 training summary saved: {summary_path}")
 
 
-def save_episode_history(output_dir: str, callback, is_phase2: bool, model=None, interrupted: bool = False, max_retries: int = 3):
+def save_episode_history(
+    output_dir: str,
+    callback: "TerminationCallback",
+    model=None,
+    interrupted: bool = False,
+    max_retries: int = 3,
+    *,
+    run_status: Optional[str] = None,
+    completion_reason: Optional[str] = None,
+    objective_achieved: Optional[bool] = None,
+    status_detail: Optional[str] = None,
+) -> bool:
     """
     Save episode history to JSON file using atomic write pattern with retries.
     
@@ -1750,17 +2162,17 @@ def save_episode_history(output_dir: str, callback, is_phase2: bool, model=None,
     Args:
         output_dir: Directory to save the history file
         callback: The training callback containing episode data
-        is_phase2: Whether this is Phase 2 training
         model: Optional model reference for timestep count
-        interrupted: Whether training was interrupted (vs completed normally)
+        interrupted: Legacy compatibility flag for interrupted snapshots
         max_retries: Number of retry attempts on failure
+        run_status: Explicit run status (`running`, `completed`, `stopped`, `failed`, `interrupted`)
+        completion_reason: Machine-readable reason for the snapshot or final state
+        objective_achieved: Whether the reliability objective was actually met
+        status_detail: Optional human-readable status detail
     
     Returns:
         True if save succeeded, False otherwise
     """
-    import tempfile
-    import shutil
-    
     # CRITICAL: Ensure output directory exists before ANY file operations
     try:
         os.makedirs(output_dir, exist_ok=True)
@@ -1769,78 +2181,84 @@ def save_episode_history(output_dir: str, callback, is_phase2: bool, model=None,
         return False
     
     history_path = os.path.join(output_dir, "episode_history.json")
+    if run_status is None:
+        run_status = 'interrupted' if interrupted else 'running'
+    if completion_reason is None:
+        completion_reason = 'interrupt_snapshot' if interrupted else 'periodic_snapshot'
+    if objective_achieved is None:
+        objective_achieved = _objective_achieved_from_reason(
+            getattr(callback, "training_stop_reason", None)
+        )
     
     for attempt in range(max_retries):
         try:
             # Common metadata
             common_data = {
                 'saved_at': datetime.now().isoformat(),
-                'status': 'interrupted' if interrupted else 'completed',
+                'status': run_status,
+                'completion_reason': completion_reason,
+                'objective_achieved': bool(objective_achieved),
                 'total_timesteps': int(model.num_timesteps) if model else 0,
+                'training_mode': 'single',
             }
-            
-            if is_phase2:
-                # Convert numpy types to native Python types
-                buildings_native = (
-                    [(int(x), int(y)) for x, y in callback.best_layout]
-                    if callback.best_layout
-                    else []
-                )
-                details_native = {k: float(v) if isinstance(v, (np.floating, float)) else int(v) if isinstance(v, (np.integer, int)) else v 
-                                  for k, v in callback.best_quality_details.items()}
-                
-                history_data = {
-                    'phase': 2,
-                    'best_quality': float(callback.best_quality),
-                    'best_quality_details': details_native,
-                    'best_layout': buildings_native,
-                    'total_episodes': int(callback.total_episodes),
-                    'completed_episodes': int(callback.completed_episodes),
-                    'patience': int(callback.patience),
-                    **common_data,
-                }
-            else:
-                # episode_history is a deque(maxlen=2000), so it auto-truncates
-                # Convert to list for JSON serialization
-                history_entries = list(callback.episode_history) if callback.episode_history else []
-                # Check if history was truncated by comparing total episodes vs saved entries
-                # The deque maxlen is 2000, so if total_episodes > 2000, some history was lost
-                history_maxlen = 2000  # Matches deque maxlen in TerminationCallback.__init__
-                is_truncated = callback.total_episodes > history_maxlen
-                
-                history_data = {
-                    'phase': 1,
-                    'best_buildings': int(callback.best_buildings),
-                    'total_episodes': int(callback.total_episodes),
-                    'termination_threshold': float(callback.termination_threshold),
-                    'curriculum_threshold': float(callback.curriculum_threshold),
-                    'early_reliability_window': int(callback.early_reliability_window),
-                    'early_curriculum_threshold': float(callback.early_curriculum_threshold),
-                    'early_curriculum_step': int(callback.early_curriculum_step),
-                    'fast_start_target_max': int(callback.fast_start_target_max),
-                    'near_frontier_gap': int(callback.near_frontier_gap),
-                    'frontier_activation_buildings': int(callback.frontier_activation_buildings),
-                    'early_target_lead': int(callback.early_target_lead),
-                    'reliability_window': int(callback.reliability_window),
-                    'curriculum_target': int(callback.curriculum_target),
-                    'curriculum_band': int(callback.curriculum_band),
-                    'near_target_bonus_scale': float(callback.near_target_bonus_scale),
-                    'last_curriculum_window': int(callback.last_curriculum_window),
-                    'last_phase1_regime': callback.last_phase1_regime,
-                    'curriculum_mastery_definition': 'strict>=target',
-                    'frontier_mastery_definition': 'strict>=best',
-                    'last_curriculum_success_pct': float(callback.last_curriculum_success_pct),
-                    'last_best_success_pct': float(callback.last_best_success_pct),
-                    'last_near_target_curriculum_pct': float(
-                        callback.last_near_target_curriculum_pct
-                    ),
-                    'last_near_target_best_pct': float(callback.last_near_target_best_pct),
-                    'termination_triggered': callback.termination_triggered,
-                    'history': history_entries,
-                    'history_truncated': is_truncated,
-                    'total_history_entries': len(history_entries),
-                    **common_data,
-                }
+            if status_detail:
+                common_data['status_detail'] = status_detail
+
+            # episode_history is a deque(maxlen=2000), so it auto-truncates
+            history_entries = list(callback.episode_history) if callback.episode_history else []
+            history_maxlen = 2000  # Matches deque maxlen in TerminationCallback.__init__
+            is_truncated = callback.total_episodes > history_maxlen
+
+            history_data = {
+                'best_buildings': int(callback.best_buildings),
+                'total_episodes': int(callback.total_episodes),
+                'termination_threshold': float(callback.termination_threshold),
+                'curriculum_threshold': float(callback.curriculum_threshold),
+                'early_reliability_window': int(callback.early_reliability_window),
+                'early_curriculum_threshold': float(callback.early_curriculum_threshold),
+                'early_curriculum_step': int(callback.early_curriculum_step),
+                'fast_start_target_max': int(callback.fast_start_target_max),
+                'near_frontier_gap': int(callback.near_frontier_gap),
+                'frontier_activation_buildings': int(callback.frontier_activation_buildings),
+                'early_target_lead': int(callback.early_target_lead),
+                'reliability_window': int(callback.reliability_window),
+                'curriculum_target': int(callback.curriculum_target),
+                'curriculum_band': int(callback.curriculum_band),
+                'near_target_bonus_scale': float(callback.near_target_bonus_scale),
+                'last_curriculum_window': int(callback.last_curriculum_window),
+                'last_training_regime': callback.last_training_regime,
+                'curriculum_mastery_definition': 'strict>=target',
+                'frontier_mastery_definition': 'strict>=best',
+                'last_curriculum_success_pct': float(callback.last_curriculum_success_pct),
+                'last_best_success_pct': float(callback.last_best_success_pct),
+                'last_near_target_curriculum_pct': float(
+                    callback.last_near_target_curriculum_pct
+                ),
+                'last_near_target_best_pct': float(callback.last_near_target_best_pct),
+                'plateau_rescue_active': bool(callback.plateau_rescue_active),
+                'plateau_rescue_duration': int(callback.plateau_rescue_duration),
+                'plateau_rescue_trigger_episodes': int(
+                    callback.plateau_rescue_trigger_episodes
+                ),
+                'plateau_rescue_curriculum_success_max': float(
+                    callback.plateau_rescue_curriculum_success_max
+                ),
+                'plateau_rescue_near_target_min': float(
+                    callback.plateau_rescue_near_target_min
+                ),
+                'plateau_rescue_entropy_multiplier': float(
+                    callback.plateau_rescue_entropy_multiplier
+                ),
+                'plateau_rescue_replay_candidates': int(
+                    callback.plateau_rescue_replay_candidates
+                ),
+                'termination_triggered': callback.termination_triggered,
+                'termination_reason': getattr(callback, 'training_stop_reason', None),
+                'history': history_entries,
+                'history_truncated': is_truncated,
+                'total_history_entries': len(history_entries),
+                **common_data,
+            }
             
             # ATOMIC WRITE: Write to temp file first, then rename
             # This prevents corruption if interrupted during write
@@ -1915,7 +2333,8 @@ def _render_initial_scene(layouts_dir: str, scene_path: Optional[str], seed: int
     Render the initial scene (no buildings, just obstacles) at the start of training.
     
     Uses the same visualization style as visualize_layout_with_quality for consistency.
-    Includes real sunlight simulation to show obstacle shadows.
+    Real sunlight overlays are optional and disabled by default during training so
+    callback diagnostics never block rollout collection.
     
     Args:
         layouts_dir: Directory to save the render
@@ -1923,14 +2342,13 @@ def _render_initial_scene(layouts_dir: str, scene_path: Optional[str], seed: int
         seed: Random seed for environment
     """
     from utils.visualize import visualize_layout_with_quality
-    from envs.building_layout_env import BuildingLayoutEnv
-    from envs.sunlight_wrapper import SunlightSimulator
     
     # Load scene configuration (obstacles and site dimensions)
     obstacles = []
     site_width = 200   # Default
     site_height = 200  # Default
     scene_name = "empty"
+    scene_mask = None
     if scene_path:
         try:
             from utils.scene_loader import load_scene
@@ -1939,20 +2357,27 @@ def _render_initial_scene(layouts_dir: str, scene_path: Optional[str], seed: int
             site_width = scene.site_width
             site_height = scene.site_height
             scene_name = scene.name
+            scene_mask = (
+                scene.get_buildable_mask()
+                if (scene.has_boundary() or scene.has_cutouts())
+                else None
+            )
         except Exception:
             pass
     
-    # Run real sunlight simulation with obstacles (no buildings)
     sunlight_grid = None
-    try:
-        simulator = SunlightSimulator(
-            force_cpu=True, obstacles=obstacles,
-            site_width=site_width, site_height=site_height
-        )
-        sunlight_matrix = simulator.get_sunlight_matrix([])  # No buildings
-        sunlight_grid = np.clip(sunlight_matrix / 480.0, 0.0, 1.0)
-    except Exception as e:
-        print(f"  Warning: Could not compute initial sunlight: {e}")
+    if RENDER_TRAINING_SUNLIGHT:
+        try:
+            from envs.sunlight_wrapper import SunlightSimulator
+
+            simulator = SunlightSimulator(
+                force_cpu=True, obstacles=obstacles,
+                site_width=site_width, site_height=site_height
+            )
+            sunlight_matrix = simulator.get_sunlight_matrix([])  # No buildings
+            sunlight_grid = np.clip(sunlight_matrix / 480.0, 0.0, 1.0)
+        except Exception as e:
+            print(f"  Warning: Could not compute initial sunlight: {e}")
     
     # Use the standard visualization function for consistency
     save_path = os.path.join(layouts_dir, "initial_scene.png")
@@ -1961,161 +2386,13 @@ def _render_initial_scene(layouts_dir: str, scene_path: Optional[str], seed: int
         quality_details={'distribution_score': 1.0, 'sunlight_score': 1.0, 'combined_score': 1.0, 'num_buildings': 0},
         sunlight_map=sunlight_grid,
         obstacles=obstacles,
+        scene_mask=scene_mask,
         save_path=save_path,
         title=f'Initial Scene: {scene_name} (0 buildings, {len(obstacles)} obstacles)',
         show=False,
         site_width=site_width,
         site_height=site_height,
     )
-
-
-def evaluate_pretrained_model(
-    model_path: str,
-    scene_path: Optional[str],
-    n_episodes: int = 20,
-    reliability_threshold: float = 0.7,
-    seed: int = 42,
-    curriculum_band: int = 0,
-    max_observation_dim: Optional[int] = 200,
-) -> Tuple[int, int]:
-    """
-    Evaluate a pre-trained model on a target scene to determine the initial curriculum target.
-    
-    This function is used for transfer learning to skip curriculum levels that the
-    model has already mastered, enabling faster adaptation to new scenes.
-    
-    Args:
-        model_path: Path to the pre-trained model (.zip file)
-        scene_path: Path to the target scene YAML file
-        n_episodes: Number of evaluation episodes to run
-        reliability_threshold: Success rate threshold to consider a building count reliable (default: 0.7 = 70%)
-        seed: Random seed for reproducibility
-        curriculum_band: Closing-band width used only for auxiliary near-target diagnostics
-    
-    Returns:
-        Tuple of:
-            - Initial curriculum target (highest reliable target with >= reliability_threshold success rate)
-            - Highest building count observed during pre-evaluation
-    """
-    print("\n" + "=" * 70)
-    print("TRANSFER LEARNING - Pre-Evaluation")
-    print("=" * 70)
-    print(f"Model: {model_path}")
-    print(f"Target scene: {scene_path or '(empty scene)'}")
-    print(f"Evaluation episodes: {n_episodes}")
-    print(f"Reliability threshold: {reliability_threshold * 100:.0f}%")
-    print(f"Curriculum band (aux diagnostics only): {curriculum_band}")
-    print("-" * 70)
-    
-    # Load model (without environment - we'll create our own)
-    model = MaskablePPO.load(model_path, device="cpu")
-    
-    def mask_fn(env):
-        return env.get_action_mask()
-    
-    # Track building counts per episode
-    building_counts = []
-    
-    print(f"\nRunning {n_episodes} evaluation episodes...")
-    
-    for ep in range(n_episodes):
-        # Create fresh environment for each episode
-        env = BuildingLayoutEnv(
-            max_buildings=None,  # No limit during evaluation
-            use_mock_simulation=False,  # Use real simulation
-            render_mode=None,
-            scene_path=scene_path,
-            max_observation_dim=max_observation_dim,
-        )
-        env = ActionMasker(env, mask_fn)
-        
-        obs, info = env.reset(seed=seed + ep)
-        done = False
-        
-        while not done:
-            # Get action mask
-            base_env = env
-            while hasattr(base_env, 'env'):
-                base_env = base_env.env
-            action_masks = base_env.get_action_mask()
-            
-            # Check if any valid actions remain
-            if not np.any(action_masks):
-                break
-            
-            # Predict action with masking
-            action, _ = model.predict(obs, deterministic=True, action_masks=action_masks)
-            obs, reward, terminated, truncated, info = env.step(action)
-            done = terminated or truncated
-        
-        # Get final building count
-        base_env = env
-        while hasattr(base_env, 'env'):
-            base_env = base_env.env
-        num_buildings = len(base_env.buildings)
-        building_counts.append(num_buildings)
-        
-        print(f"  Episode {ep + 1:3d}/{n_episodes}: {num_buildings} buildings")
-        
-        env.close()
-    
-    # Compute statistics
-    building_counts = np.array(building_counts)
-    mean_buildings = np.mean(building_counts)
-    max_buildings = np.max(building_counts)
-    min_buildings = np.min(building_counts)
-    
-    # Find the highest building count where success rate >= reliability_threshold
-    # "Success" at count N means achieving >= N buildings
-    initial_curriculum = 1  # Minimum
-    
-    for target in range(1, int(max_buildings) + 1):
-        success_count = np.sum(building_counts >= target)
-        success_rate = success_count / n_episodes
-        
-        if success_rate >= reliability_threshold:
-            initial_curriculum = target
-        else:
-            break  # Stop at first failure - curriculum is sequential
-    
-    # Print results
-    print("\n" + "-" * 70)
-    print("Pre-evaluation results:")
-    print(f"  Mean buildings: {mean_buildings:.1f}")
-    print(f"  Min buildings: {min_buildings}")
-    print(f"  Max buildings: {max_buildings}")
-    print(f"  Building count distribution: {dict(zip(*np.unique(building_counts, return_counts=True)))}")
-    print()
-    
-    # Show success rates for each level
-    print("  Success rates by target:")
-    for target in range(1, int(max_buildings) + 2):
-        success_count = np.sum(building_counts >= target)
-        success_rate = success_count / n_episodes
-        marker = " ✓" if success_rate >= reliability_threshold else ""
-        success_label = f">= {target}"
-        near_target_rate = 0.0
-        if curriculum_band > 0 and target > 1:
-            near_floor = max(target - curriculum_band, 1)
-            near_target_count = np.sum((building_counts >= near_floor) & (building_counts < target))
-            near_target_rate = near_target_count / n_episodes
-            near_target_label = (
-                f", near-target [{near_floor}, {target - 1}]: {near_target_rate * 100:5.1f}%"
-            )
-        else:
-            near_target_label = ""
-        print(
-            f"    Target {target:2d}: {success_rate * 100:5.1f}% "
-            f"({success_count}/{n_episodes}, {success_label}){near_target_label}{marker}"
-        )
-        if success_rate == 0 and near_target_rate == 0.0:
-            break
-    
-    print()
-    print(f"Initial curriculum target set to: {initial_curriculum}")
-    print("=" * 70 + "\n")
-    
-    return initial_curriculum, int(max_buildings)
 
 
 def enforce_rollout_length_floor(n_steps: int, n_steps_min: int) -> tuple[int, bool]:
@@ -2127,29 +2404,135 @@ def enforce_rollout_length_floor(n_steps: int, n_steps_min: int) -> tuple[int, b
     return n_steps, False
 
 
+def get_scene_max_dimension(scene_path: Optional[str]) -> Optional[int]:
+    """Return the longest edge of the configured scene, if any."""
+    if not scene_path:
+        return None
+    scene = load_scene(scene_path)
+    return max(int(scene.site_width), int(scene.site_height))
+
+
+def resolve_rollout_profile_defaults(args: Any) -> None:
+    """Resolve rollout geometry defaults from scene size and execution mode."""
+    scene_max_dimension = get_scene_max_dimension(getattr(args, "scene", None))
+    requested_profile = getattr(args, "rollout_profile", "auto")
+    explicit_n_envs = getattr(args, "n_envs", None) is not None
+    explicit_n_steps = getattr(args, "n_steps", None) is not None
+
+    if requested_profile == "auto":
+        if scene_max_dimension is not None and scene_max_dimension <= SMALL_SITE_MAX_DIM:
+            profile_name = "sample-efficient"
+            reason = (
+                f"auto-selected small-site profile for {scene_max_dimension}m scene"
+            )
+        elif getattr(args, "worker_gpus", None):
+            if torch.cuda.device_count() > 1:
+                profile_name = "throughput"
+                reason = (
+                    "auto-selected distributed throughput profile because worker GPUs "
+                    "were provided and multiple CUDA devices are visible"
+                )
+            else:
+                profile_name = "local-default"
+                reason = (
+                    "auto-selected local default profile because only one CUDA device "
+                    "is visible despite worker GPU hints"
+                )
+        else:
+            profile_name = "local-default"
+            if scene_max_dimension is None:
+                reason = "auto-selected local default profile because no scene was provided"
+            else:
+                reason = (
+                    "auto-selected local default profile for a larger scene without "
+                    "distributed worker GPUs"
+                )
+    else:
+        profile_name = requested_profile
+        reason = f"requested rollout profile `{requested_profile}`"
+
+    profile = ROLLOUT_PROFILES[profile_name]
+    if not explicit_n_envs:
+        args.n_envs = int(profile["n_envs"])
+    if not explicit_n_steps:
+        args.n_steps = int(profile["n_steps"])
+    if getattr(args, "batch_size", None) is None:
+        if explicit_n_envs or explicit_n_steps:
+            args.batch_size = max(int(args.n_envs) * int(args.n_steps) // 2, 1)
+        else:
+            args.batch_size = int(profile["batch_size"])
+
+    args.scene_max_dimension = scene_max_dimension
+    args.rollout_profile_resolved = profile_name
+    args.rollout_profile_reason = reason
+    args.rollout_profile_description = str(profile["description"])
+
+
+def resolve_controller_defaults(args: Any) -> None:
+    """Resolve curriculum and reliability defaults after rollout geometry is known."""
+    profile_name = getattr(args, "rollout_profile_resolved", "local-default")
+    profile = CONTROLLER_DEFAULTS[profile_name]
+
+    if getattr(args, "curriculum_threshold", None) is None:
+        args.curriculum_threshold = float(profile["curriculum_threshold"])
+    if getattr(args, "early_curriculum_threshold", None) is None:
+        args.early_curriculum_threshold = float(profile["early_curriculum_threshold"])
+    if getattr(args, "reliability_window", None) is None:
+        args.reliability_window = int(profile["reliability_window"])
+    if getattr(args, "early_reliability_window", None) is None:
+        args.early_reliability_window = int(profile["early_reliability_window"])
+
+    args.controller_default_profile = profile_name
+    args.controller_default_description = str(profile["description"])
+
+
+def enforce_batch_size_cap(
+    batch_size: int,
+    *,
+    n_envs: int,
+    n_steps: int,
+) -> tuple[int, bool]:
+    """Clamp PPO batch size to the rollout buffer size."""
+    max_batch_size = max(n_envs * n_steps, 1)
+    if batch_size > max_batch_size:
+        return max_batch_size, True
+    return batch_size, False
+
+
 def main():
     import argparse
     parser = argparse.ArgumentParser(description='Production PPO Training')
-    parser.add_argument('--patience', type=int, default=100,
-                        help='Phase 2 only: Stop after N completed episodes without quality improvement (default: 100)')
-    parser.add_argument('--n-envs', type=int, default=18,
-                        help='Number of parallel environments')
+    parser.add_argument(
+        '--rollout-profile',
+        type=str,
+        choices=["auto", "local-default", "sample-efficient", "throughput"],
+        default="auto",
+        help=(
+            'Rollout geometry preset. `auto` selects the March 26 sample-efficient '
+            '42x48x1008 profile for <=200m scenes, the distributed throughput profile '
+            'when worker GPUs are provided, and otherwise keeps the conservative local defaults.'
+        ),
+    )
+    parser.add_argument('--n-envs', type=int, default=None,
+                        help='Optional override for the number of parallel environments')
     parser.add_argument('--seed', type=int, default=42,
                         help='Random seed')
     parser.add_argument('--lr', type=float, default=3e-4,
                         help='Learning rate')
     parser.add_argument('--ent-coef', type=float, default=0.01,
                         help='Entropy coefficient')
-    parser.add_argument('--batch-size', type=int, default=256,
-                        help='Batch size')
-    parser.add_argument('--n-steps', type=int, default=32,
-                        help='Steps per environment per rollout (default: 32)')
+    parser.add_argument('--batch-size', type=int, default=None,
+                        help='Optional override for PPO batch size')
+    parser.add_argument('--n-steps', type=int, default=None,
+                        help='Optional override for steps per environment per rollout')
     parser.add_argument('--n-steps-min', type=int, default=0,
                         help='Minimum rollout length floor for stable PPO updates (default: 0)')
     parser.add_argument('--gae-lambda', type=float, default=0.95,
                         help='GAE lambda (default: 0.95)')
     parser.add_argument('--n-epochs', type=int, default=4,
                         help='Number of PPO epochs per update (default: 4)')
+    parser.add_argument('--total-timesteps-target', type=int, default=100_000_000,
+                        help='Training timestep budget before stopping if reliability is not reached (default: 100000000)')
     parser.add_argument('--multiproc', action='store_true',
                         help='Use SubprocVecEnv for true multiprocessing (recommended for many envs)')
     parser.add_argument('--batched-simulation', action='store_true',
@@ -2160,17 +2543,17 @@ def main():
                         help='Use fast shadow projection algorithm (default: enabled)')
     parser.add_argument('--no-shadow-projection', dest='shadow_projection', action='store_false',
                         help='Disable shadow projection, use ray-tracing instead')
-    # Curriculum learning arguments (Phase 1)
-    parser.add_argument('--curriculum-threshold', type=float, default=0.8,
-                        help='Success rate to advance curriculum (default: 0.8 = 80%%)')
-    parser.add_argument('--early-curriculum-threshold', type=float, default=0.8,
-                        help='Legacy compatibility option; standard controller also uses 0.8 by default')
+    # Curriculum learning arguments
+    parser.add_argument('--curriculum-threshold', type=float, default=None,
+                        help='Optional curriculum advancement threshold. Auto/default uses 0.7.')
+    parser.add_argument('--early-curriculum-threshold', type=float, default=None,
+                        help='Optional early curriculum threshold. Auto matches the resolved small-scene or standard controller defaults.')
     parser.add_argument('--termination-threshold', type=float, default=0.95,
                         help='Success rate at best to terminate (default: 0.95 = 95%%)')
-    parser.add_argument('--reliability-window', type=int, default=100,
-                        help='Number of episodes to evaluate success rate (default: 100)')
-    parser.add_argument('--early-reliability-window', type=int, default=100,
-                        help='Legacy compatibility option; standard controller also uses 100 by default')
+    parser.add_argument('--reliability-window', type=int, default=None,
+                        help='Optional reliability window in episodes. Auto/default uses 50.')
+    parser.add_argument('--early-reliability-window', type=int, default=None,
+                        help='Optional early reliability window. Auto matches the resolved small-scene or standard controller defaults.')
     parser.add_argument('--early-curriculum-step', type=int, default=1,
                         help='How many curriculum targets to climb per early graduation (default: 1)')
     parser.add_argument('--fast-start-target-max', type=int, default=0,
@@ -2185,12 +2568,12 @@ def main():
                         help='Closing-band width for dense shaping and diagnostics (default: 0)')
     parser.add_argument('--helper-activation-target', type=int, default=1,
                         help='Legacy compatibility option; helper shaping is effectively enabled from the start')
-    parser.add_argument('--phase1-efficiency-bonus-scale', type=float, default=1.0,
-                        help='Scale factor for the base Phase 1 efficiency step bonus (default: 1.0)')
-    parser.add_argument('--phase1-progressive-bonus-scale', type=float, default=1.0,
-                        help='Scale factor for the base Phase 1 late-building step bonus (default: 1.0)')
-    parser.add_argument('--phase1-terminal-reward-scale', type=float, default=1.0,
-                        help='Scale factor for the base Phase 1 terminal count reward before wrapper shaping (default: 1.0)')
+    parser.add_argument('--efficiency-bonus-scale', type=float, default=1.0,
+                        help='Scale factor for the base efficiency step bonus (default: 1.0)')
+    parser.add_argument('--progressive-bonus-scale', type=float, default=1.0,
+                        help='Scale factor for the base late-building step bonus (default: 1.0)')
+    parser.add_argument('--terminal-reward-scale', type=float, default=1.0,
+                        help='Scale factor for the base terminal count reward before wrapper shaping (default: 1.0)')
     parser.add_argument('--frontier-extra-episodes', type=int, default=0,
                         help='Extra exploration episodes after reliable frontier mastery (default: 0)')
     parser.add_argument('--frontier-entropy-multiplier', type=float, default=1.0,
@@ -2232,42 +2615,79 @@ def main():
     parser.add_argument('--early-similarity-placement-budget', type=int, default=12,
                         help='Early similarity-assisted placements before annealed guidance decays to its floor (default: 12)')
     parser.add_argument('--early-guidance-decay-floor', type=float, default=0.25,
-                        help='Fraction of the early teacher boost retained after the annealing budget is exhausted (default: 0.25)')
+                        help='Fraction of the early guidance boost retained after the annealing budget is exhausted (default: 0.25)')
+    parser.add_argument('--plateau-rescue-trigger-episodes', type=int, default=0,
+                        help='Episodes without improvement/curriculum advance before plateau rescue can activate (default: 0 disables)')
+    parser.add_argument('--plateau-rescue-duration', type=int, default=0,
+                        help='How many episodes a plateau rescue window remains active once triggered (default: 0 disables)')
+    parser.add_argument('--plateau-rescue-curriculum-success-max', type=float, default=0.0,
+                        help='Maximum strict curriculum success rate that still counts as a plateau rescue candidate (default: 0.0)')
+    parser.add_argument('--plateau-rescue-near-target-min', type=float, default=0.0,
+                        help='Minimum near-target progress rate required before plateau rescue can activate (default: 0.0)')
+    parser.add_argument('--plateau-rescue-entropy-multiplier', type=float, default=1.0,
+                        help='Entropy multiplier applied while plateau rescue is active (default: 1.0)')
+    parser.add_argument('--plateau-rescue-guided-exploration-prob', type=float, default=0.0,
+                        help='Guided-start probability floor while plateau rescue is active (default: 0.0 keeps baseline)')
+    parser.add_argument('--plateau-rescue-guided-frontier-multiplier', type=float, default=0.0,
+                        help='Frontier guided-start multiplier floor while plateau rescue is active (default: 0.0 keeps baseline)')
+    parser.add_argument('--plateau-rescue-reference-similarity-bonus', type=float, default=0.0,
+                        help='Reference similarity bonus floor while plateau rescue is active (default: 0.0 keeps baseline)')
+    parser.add_argument('--plateau-rescue-near-target-bonus-scale', type=float, default=0.0,
+                        help='Near-target bonus floor while plateau rescue is active (default: 0.0 keeps baseline)')
+    parser.add_argument('--plateau-rescue-replay-candidates', type=int, default=0,
+                        help='How many near-miss layouts to broadcast for plateau-rescue replay (default: 0 disables)')
     # Curriculum stagnation parameters (handles physical limits)
     parser.add_argument('--stagnation-threshold', type=int, default=1000,
                         help='Episodes with <5%% success before stagnation action (default: 1000)')
     parser.add_argument('--stagnation-grace', type=int, default=200,
                         help='Grace period after curriculum advance before checking stagnation (default: 200)')
-    # Phase 2 arguments
-    parser.add_argument('--phase2', action='store_true',
-                        help='Run Phase 2 (layout optimization) instead of Phase 1')
     parser.add_argument('--max-buildings', type=int, default=None,
-                        help='Maximum buildings for Phase 2 (required if --phase2)')
-    parser.add_argument('--max-episodes', type=int, default=10000,
-                        help='Maximum total episodes for Phase 2 only (default: 10000). Phase 1 runs until reliability or manual stop.')
-    parser.add_argument('--load-model', type=str, default=None,
-                        help='Path to model to load (for Phase 2 continuation)')
-    parser.add_argument('--from-scratch', action='store_true',
-                        help='Explicitly allow Phase 2 training from scratch without loading a model')
+                        help='Optional building-count cap for training/evaluation environments')
     parser.add_argument('--scene', type=str, default=None,
                         help='Path to scene YAML file (e.g., "scenes/center_fountain.yaml"). If not specified, uses empty scene.')
+    parser.add_argument(
+        '--policy-stack',
+        type=str,
+        default=POLICY_STACK_AUTO,
+        choices=list(POLICY_STACK_CHOICES),
+        help=(
+            'Policy/observation stack. `auto` selects the legacy CNN path used by the '
+            'formal training runs; `multi-input` keeps the Dict-observation policy stack.'
+        ),
+    )
     parser.add_argument('--max-observation-dim', type=int, default=200,
                         help='Maximum spatial dimension fed to the policy observation grid; larger scenes are downsampled for the CNN (default: 200)')
+    parser.add_argument(
+        '--final-inference-episodes',
+        type=int,
+        default=DEFAULT_FINAL_INFERENCE_EPISODES,
+        help=(
+            'Number of post-training inference candidates to evaluate before ranking '
+            f'the best layouts (default: {DEFAULT_FINAL_INFERENCE_EPISODES}, set 0 to disable)'
+        ),
+    )
+    parser.add_argument(
+        '--final-inference-top-k',
+        type=int,
+        default=DEFAULT_FINAL_INFERENCE_TOP_K,
+        help=(
+            'How many top-scoring post-training inference layouts to save after the '
+            f'candidate search (default: {DEFAULT_FINAL_INFERENCE_TOP_K})'
+        ),
+    )
     parser.add_argument('--feature-extractor', type=str, default='auto',
                         choices=['auto', 'CustomCNN', 'LightweightCNN', 'DeepCNN'],
-                        help='Feature extractor for the policy. "auto" keeps legacy settings for loaded models and uses a lighter extractor for fresh large-scene runs (default: auto)')
+                        help='Feature extractor for the multi-input policy stack. Ignored by the legacy CNN stack. "auto" uses a lighter extractor for fresh large-scene runs (default: auto)')
     parser.add_argument('--feature-dim', type=int, default=0,
-                        help='Feature extractor output dimension. 0 uses the extractor default/auto policy (default: 0)')
+                        help='Feature extractor output dimension for the multi-input policy stack. 0 uses the extractor default/auto policy (default: 0)')
     parser.add_argument('--policy-hidden-dim', type=int, default=0,
-                        help='Hidden dimension for both policy/value MLP heads. 0 keeps legacy default except for auto large-scene slimming (default: 0)')
-    # Transfer learning parameters
-    parser.add_argument('--initial-curriculum', type=int, default=None,
-                        help='Override initial curriculum target for transfer learning (default: auto-detect via pre-evaluation)')
-    parser.add_argument('--pre-eval-episodes', type=int, default=20,
-                        help='Number of episodes for pre-evaluation when using transfer learning (default: 20)')
-    parser.add_argument('--skip-pre-eval', action='store_true',
-                        help='Skip pre-evaluation and start curriculum from 1 even when loading a model')
+                        help='Hidden dimension for both policy/value MLP heads in the multi-input policy stack. 0 keeps legacy default except for auto large-scene slimming (default: 0)')
     args = parser.parse_args()
+    try:
+        resolve_rollout_profile_defaults(args)
+    except Exception as error:
+        parser.error(f"Failed to resolve rollout profile for scene `{args.scene}`: {error}")
+    resolve_controller_defaults(args)
 
     args.n_steps, n_steps_adjusted = enforce_rollout_length_floor(
         n_steps=args.n_steps,
@@ -2279,77 +2699,60 @@ def main():
             f"(minimum {args.n_steps_min}).",
             flush=True,
         )
-    
-    # Validate Phase 2 arguments
-    if args.phase2 and args.max_buildings is None:
-        parser.error("--phase2 requires --max-buildings")
-    
-    # Error if running Phase 2 without loading a model (unless explicitly allowed)
-    if args.phase2 and not args.load_model and not args.from_scratch:
-        parser.error(
-            "Phase 2 requires a Phase 1 model. Use --load-model <path> to specify one.\n"
-            "If you really want to train from scratch, add --from-scratch flag."
+    args.batch_size, batch_size_adjusted = enforce_batch_size_cap(
+        args.batch_size,
+        n_envs=args.n_envs,
+        n_steps=args.n_steps,
+    )
+    if batch_size_adjusted:
+        print(
+            f"Warning: --batch-size exceeded rollout buffer; adjusted to {args.batch_size} "
+            f"(max {args.n_envs * args.n_steps}).",
+            flush=True,
         )
-    
-    # Warn if running Phase 2 from scratch
-    if args.phase2 and not args.load_model:
-        print("\n" + "!"*70)
-        print("WARNING: Running Phase 2 without loading a Phase 1 model!")
-        print("         The model will train from scratch instead of fine-tuning.")
-        print("!"*70 + "\n")
-    
-    # Determine phase
-    is_phase2 = args.phase2
-    
-    if is_phase2:
-        # Phase 2: Layout optimization
-        Phase2MonitorEnv.patience = args.patience
-        Phase2MonitorEnv.max_buildings_target = args.max_buildings
-        Phase2MonitorEnv.max_total_episodes = args.max_episodes
-        Phase2MonitorEnv.reset_tracking()
-    else:
-        # Phase 1: Building count optimization with curriculum learning
-        # Note: Phase 1 uses reliability-based termination (termination_threshold),
-        # not patience-based. Curriculum advances at curriculum_threshold success rate.
-        EpisodeMonitorEnv.curriculum_threshold = args.curriculum_threshold
-        EpisodeMonitorEnv.termination_threshold = args.termination_threshold
-        EpisodeMonitorEnv.reliability_window = args.reliability_window
-        EpisodeMonitorEnv.early_reliability_window = args.early_reliability_window
-        EpisodeMonitorEnv.early_curriculum_threshold = args.early_curriculum_threshold
-        EpisodeMonitorEnv.early_curriculum_step = args.early_curriculum_step
-        EpisodeMonitorEnv.fast_start_target_max = args.fast_start_target_max
-        EpisodeMonitorEnv.helper_activation_target = args.helper_activation_target
-        EpisodeMonitorEnv.near_frontier_gap = args.near_frontier_gap
-        EpisodeMonitorEnv.frontier_activation_buildings = args.frontier_activation_buildings
-        EpisodeMonitorEnv.early_target_lead = args.early_target_lead
-        EpisodeMonitorEnv.curriculum_band = args.curriculum_band
-        EpisodeMonitorEnv.curriculum_excess_bonus = args.curriculum_excess_bonus
-        EpisodeMonitorEnv.curriculum_meet_bonus = args.curriculum_meet_bonus
-        EpisodeMonitorEnv.curriculum_penalty_scale = args.curriculum_penalty_scale
-        EpisodeMonitorEnv.early_curriculum_excess_bonus = args.early_curriculum_excess_bonus
-        EpisodeMonitorEnv.early_curriculum_meet_bonus = args.early_curriculum_meet_bonus
-        EpisodeMonitorEnv.early_curriculum_penalty_scale = args.early_curriculum_penalty_scale
-        EpisodeMonitorEnv.near_target_bonus_scale = args.near_target_bonus_scale
-        EpisodeMonitorEnv.early_near_target_bonus_scale = args.early_near_target_bonus_scale
-        EpisodeMonitorEnv.guided_exploration_prob = args.guided_exploration_prob
-        EpisodeMonitorEnv.early_guided_exploration_prob = args.early_guided_exploration_prob
-        EpisodeMonitorEnv.guided_frontier_multiplier = args.guided_frontier_multiplier
-        EpisodeMonitorEnv.reference_similarity_bonus = args.reference_similarity_bonus
-        EpisodeMonitorEnv.early_reference_similarity_bonus = args.early_reference_similarity_bonus
-        EpisodeMonitorEnv.min_reference_buildings_for_guided = (
-            args.min_reference_buildings_for_guided
-        )
-        EpisodeMonitorEnv.early_guided_prefix_reserve = args.early_guided_prefix_reserve
-        EpisodeMonitorEnv.early_guided_episode_budget = args.early_guided_episode_budget
-        EpisodeMonitorEnv.early_similarity_placement_budget = (
-            args.early_similarity_placement_budget
-        )
-        EpisodeMonitorEnv.early_guidance_decay_floor = args.early_guidance_decay_floor
-        EpisodeMonitorEnv.reset_tracking()
+    if args.final_inference_episodes < 0:
+        parser.error("--final-inference-episodes must be >= 0")
+    if args.final_inference_top_k <= 0:
+        parser.error("--final-inference-top-k must be >= 1")
+
+    EpisodeMonitorEnv.curriculum_threshold = args.curriculum_threshold
+    EpisodeMonitorEnv.termination_threshold = args.termination_threshold
+    EpisodeMonitorEnv.reliability_window = args.reliability_window
+    EpisodeMonitorEnv.early_reliability_window = args.early_reliability_window
+    EpisodeMonitorEnv.early_curriculum_threshold = args.early_curriculum_threshold
+    EpisodeMonitorEnv.early_curriculum_step = args.early_curriculum_step
+    EpisodeMonitorEnv.fast_start_target_max = args.fast_start_target_max
+    EpisodeMonitorEnv.helper_activation_target = args.helper_activation_target
+    EpisodeMonitorEnv.near_frontier_gap = args.near_frontier_gap
+    EpisodeMonitorEnv.frontier_activation_buildings = args.frontier_activation_buildings
+    EpisodeMonitorEnv.early_target_lead = args.early_target_lead
+    EpisodeMonitorEnv.curriculum_band = args.curriculum_band
+    EpisodeMonitorEnv.curriculum_excess_bonus = args.curriculum_excess_bonus
+    EpisodeMonitorEnv.curriculum_meet_bonus = args.curriculum_meet_bonus
+    EpisodeMonitorEnv.curriculum_penalty_scale = args.curriculum_penalty_scale
+    EpisodeMonitorEnv.early_curriculum_excess_bonus = args.early_curriculum_excess_bonus
+    EpisodeMonitorEnv.early_curriculum_meet_bonus = args.early_curriculum_meet_bonus
+    EpisodeMonitorEnv.early_curriculum_penalty_scale = args.early_curriculum_penalty_scale
+    EpisodeMonitorEnv.near_target_bonus_scale = args.near_target_bonus_scale
+    EpisodeMonitorEnv.early_near_target_bonus_scale = args.early_near_target_bonus_scale
+    EpisodeMonitorEnv.guided_exploration_prob = args.guided_exploration_prob
+    EpisodeMonitorEnv.early_guided_exploration_prob = args.early_guided_exploration_prob
+    EpisodeMonitorEnv.guided_frontier_multiplier = args.guided_frontier_multiplier
+    EpisodeMonitorEnv.reference_similarity_bonus = args.reference_similarity_bonus
+    EpisodeMonitorEnv.early_reference_similarity_bonus = args.early_reference_similarity_bonus
+    EpisodeMonitorEnv.min_reference_buildings_for_guided = (
+        args.min_reference_buildings_for_guided
+    )
+    EpisodeMonitorEnv.early_guided_prefix_reserve = args.early_guided_prefix_reserve
+    EpisodeMonitorEnv.early_guided_episode_budget = args.early_guided_episode_budget
+    EpisodeMonitorEnv.early_similarity_placement_budget = (
+        args.early_similarity_placement_budget
+    )
+    EpisodeMonitorEnv.early_guidance_decay_floor = args.early_guidance_decay_floor
+    EpisodeMonitorEnv.reset_tracking()
     
     # Create output directory with scene name prefix
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    phase_name = "phase2" if is_phase2 else "phase1"
     
     # Extract scene name for output directory
     # e.g., "scenes/scene1_large/scene.yaml" -> "scene1"
@@ -2360,7 +2763,7 @@ def main():
     else:
         scene_short = "empty"
     
-    output_dir = f"results/{scene_short}_{phase_name}_{timestamp}"
+    output_dir = f"results/{scene_short}_train_{timestamp}"
     model_dir = f"{output_dir}/models"
     tb_dir = f"{output_dir}/tensorboard"
     layouts_dir = f"{output_dir}/layouts"
@@ -2372,25 +2775,51 @@ def main():
     # NOTE: TensorBoard writer is set up AFTER SubprocVecEnv creation
     # to avoid pickle issues with thread locks in SummaryWriter
     
+    try:
+        (
+            resolved_policy_stack,
+            resolved_policy_type,
+            resolved_policy_observation_mode,
+            policy_kwargs,
+            resolved_feature_extractor,
+            resolved_feature_dim,
+            resolved_policy_hidden_dim,
+            resolved_policy_stack_reason,
+        ) = resolve_policy_config(args)
+    except Exception as error:
+        parser.error(f"Failed to resolve policy stack: {error}")
+
+    if (
+        resolved_policy_stack == POLICY_STACK_LEGACY_CNN
+        and (
+            args.feature_extractor != "auto"
+            or args.feature_dim > 0
+            or args.policy_hidden_dim > 0
+        )
+    ):
+        print(
+            "Warning: legacy CNN policy stack ignores --feature-extractor, "
+            "--feature-dim, and --policy-hidden-dim overrides.",
+            flush=True,
+        )
+
     # Print configuration
     print("="*70)
-    if is_phase2:
-        print("PHASE 2 TRAINING - Layout Quality Optimization")
-        print("="*70)
-        print(f"Max buildings: {args.max_buildings}")
-        print(f"TERMINATION: Stop after {args.patience} completed episodes with no quality improvement")
-    else:
-        print("PHASE 1 TRAINING - Building Count Optimization")
-        print("="*70)
-        print(
-            f"TERMINATION: Reliability-based - {args.termination_threshold*100:.0f}% of last "
-            f"{args.reliability_window} episodes must reach the current best building count or higher"
-        )
-        print(
-            f"CURRICULUM: Advance one target after {args.curriculum_threshold*100:.0f}% success "
-            f"over the last {args.reliability_window} episodes"
-        )
+    print("TRAINING - Building Count Optimization")
+    print("="*70)
+    print(
+        f"TERMINATION: Reliability-based - {args.termination_threshold*100:.0f}% of last "
+        f"{args.reliability_window} episodes must reach the current best building count or higher"
+    )
+    print(
+        f"CURRICULUM: Advance one target after {args.curriculum_threshold*100:.0f}% success "
+        f"over the last {args.reliability_window} episodes"
+    )
     print("-"*70)
+    print(
+        f"Rollout profile: {args.rollout_profile_resolved} "
+        f"({args.rollout_profile_reason})"
+    )
     print(f"Parallel envs: {args.n_envs}")
     print(f"Learning rate: {args.lr}")
     print(f"Entropy coef: {args.ent_coef}")
@@ -2398,17 +2827,27 @@ def main():
     print(f"GAE lambda: {args.gae_lambda}")
     print(f"Batch size: {args.batch_size}")
     print(f"PPO epochs: {args.n_epochs}")
+    print(
+        f"Policy stack: {resolved_policy_stack} "
+        f"({resolved_policy_stack_reason})"
+    )
+    print(
+        f"Policy type: {resolved_policy_type}, "
+        f"observation mode: {resolved_policy_observation_mode}"
+    )
+    print(
+        f"Feature extractor: {resolved_feature_extractor}, "
+        f"feature_dim: {resolved_feature_dim or 'default'}, "
+        f"policy_hidden_dim: {resolved_policy_hidden_dim or 'default'}"
+    )
+    print(f"Timestep budget: {args.total_timesteps_target}")
     print(f"Seed: {args.seed}")
     print(f"Output: {output_dir}")
-    if args.load_model:
-        print(f"Loading model: {args.load_model}")
-        if not is_phase2:
-            if args.initial_curriculum is not None:
-                print(f"Initial curriculum: {args.initial_curriculum} (manual override)")
-            elif args.skip_pre_eval:
-                print(f"Initial curriculum: 1 (pre-eval skipped)")
-            else:
-                print(f"Initial curriculum: (auto-detect via pre-evaluation)")
+    print(
+        f"Plateau rescue: trigger={args.plateau_rescue_trigger_episodes}, "
+        f"duration={args.plateau_rescue_duration}, "
+        f"near-target-min={args.plateau_rescue_near_target_min:.2f}"
+    )
     if args.scene:
         print(f"Scene: {args.scene}")
     else:
@@ -2416,13 +2855,11 @@ def main():
     print("="*70 + "\n")
     
     # Create training environments with REAL sunlight simulation
-    import sys as _sys  # Use alias to avoid shadowing
     def log_progress(msg):
         """Log with timestamp and immediate flush for debugging."""
-        from datetime import datetime as _dt
-        timestamp = _dt.now().strftime("%H:%M:%S.%f")[:-3]
+        timestamp = datetime.now().strftime("%H:%M:%S.%f")[:-3]
         print(f"[{timestamp}] {msg}")
-        _sys.stdout.flush()
+        sys.stdout.flush()
     
     log_progress("Starting environment creation...")
     
@@ -2452,14 +2889,14 @@ def main():
                 gpu_ids=worker_gpu_ids,
                 envs_per_gpu=gpu_env_counts,
                 scene_path=args.scene,
-                phase2=is_phase2,
                 max_buildings=args.max_buildings,
                 base_seed=args.seed,
                 use_shadow_projection=args.shadow_projection,
                 max_observation_dim=args.max_observation_dim,
-                phase1_efficiency_bonus_scale=args.phase1_efficiency_bonus_scale,
-                phase1_progressive_bonus_scale=args.phase1_progressive_bonus_scale,
-                phase1_terminal_reward_scale=args.phase1_terminal_reward_scale,
+                policy_observation_mode=resolved_policy_observation_mode,
+                efficiency_bonus_scale=args.efficiency_bonus_scale,
+                progressive_bonus_scale=args.progressive_bonus_scale,
+                terminal_reward_scale=args.terminal_reward_scale,
             )
             log_progress(f"MultiGPUBatchedVecEnv created: {n_gpus} GPUs × ~{envs_per_gpu} envs = {vec_env.num_envs} total")
             log_progress(f"Shadow projection: {'enabled (fast)' if args.shadow_projection else 'disabled (ray-tracing)'}")
@@ -2472,32 +2909,21 @@ def main():
             # Create environments with deferred simulation
             def make_deferred_env():
                 """Create environment with deferred simulation for batched execution."""
-                if is_phase2:
-                    env = Phase2MonitorEnv(
-                        use_mock_simulation=False,
-                        max_buildings=args.max_buildings,
-                        remain_threshold=0.001,
-                        force_cpu=False,
-                        scene_path=args.scene,
-                        deferred_simulation=True,
-                        max_observation_dim=args.max_observation_dim,
-                        phase1_efficiency_bonus_scale=args.phase1_efficiency_bonus_scale,
-                        phase1_progressive_bonus_scale=args.phase1_progressive_bonus_scale,
-                        phase1_terminal_reward_scale=args.phase1_terminal_reward_scale,
-                    )
-                else:
-                    env = EpisodeMonitorEnv(
-                        use_mock_simulation=False,
-                        max_buildings=None,
-                        remain_threshold=0.001,
-                        force_cpu=False,
-                        scene_path=args.scene,
-                        deferred_simulation=True,
-                        max_observation_dim=args.max_observation_dim,
-                        phase1_efficiency_bonus_scale=args.phase1_efficiency_bonus_scale,
-                        phase1_progressive_bonus_scale=args.phase1_progressive_bonus_scale,
-                        phase1_terminal_reward_scale=args.phase1_terminal_reward_scale,
-                    )
+                env = EpisodeMonitorEnv(
+                    use_mock_simulation=False,
+                    max_buildings=args.max_buildings,
+                    remain_threshold=0.001,
+                    force_cpu=False,
+                    scene_path=args.scene,
+                    deferred_simulation=True,
+                    max_observation_dim=args.max_observation_dim,
+                    policy_observation_mode=resolved_policy_observation_mode,
+                    efficiency_bonus_scale=args.efficiency_bonus_scale,
+                    progressive_bonus_scale=args.progressive_bonus_scale,
+                    terminal_reward_scale=args.terminal_reward_scale,
+                    guided_reset_use_shadow_projection=args.shadow_projection,
+                )
+                env.prewarm_guided_start_resources()
                 return env
             
             # Create the batched vec env
@@ -2519,13 +2945,15 @@ def main():
             log_progress(f"Single GPU mode (GPU {worker_gpu_ids[0]}), using DummyVecEnv")
             log_progress(f"Creating {args.n_envs} GPU-accelerated environments...")
             env_fns = [
-                make_env(args.seed + i, use_mock=False, phase2=is_phase2,
+                make_env(args.seed + i, use_mock=False,
                          max_buildings=args.max_buildings, force_cpu=False, gpu_id=None,
                          scene_path=args.scene,
                          max_observation_dim=args.max_observation_dim,
-                         phase1_efficiency_bonus_scale=args.phase1_efficiency_bonus_scale,
-                         phase1_progressive_bonus_scale=args.phase1_progressive_bonus_scale,
-                         phase1_terminal_reward_scale=args.phase1_terminal_reward_scale)
+                         policy_observation_mode=resolved_policy_observation_mode,
+                         efficiency_bonus_scale=args.efficiency_bonus_scale,
+                         progressive_bonus_scale=args.progressive_bonus_scale,
+                         terminal_reward_scale=args.terminal_reward_scale,
+                         guided_reset_use_shadow_projection=args.shadow_projection)
                 for i in range(args.n_envs)
             ]
             vec_env = DummyVecEnv(env_fns)
@@ -2549,13 +2977,15 @@ def main():
                 n_envs_this_gpu = envs_per_gpu + (1 if gpu_idx < remainder else 0)
                 for _ in range(n_envs_this_gpu):
                     env_fns.append(
-                        make_env(args.seed + env_idx, use_mock=False, phase2=is_phase2,
+                        make_env(args.seed + env_idx, use_mock=False,
                                  max_buildings=args.max_buildings, force_cpu=False, gpu_id=gpu_id,
                                  scene_path=args.scene,
                                  max_observation_dim=args.max_observation_dim,
-                                 phase1_efficiency_bonus_scale=args.phase1_efficiency_bonus_scale,
-                                 phase1_progressive_bonus_scale=args.phase1_progressive_bonus_scale,
-                                 phase1_terminal_reward_scale=args.phase1_terminal_reward_scale)
+                                 policy_observation_mode=resolved_policy_observation_mode,
+                                 efficiency_bonus_scale=args.efficiency_bonus_scale,
+                                 progressive_bonus_scale=args.progressive_bonus_scale,
+                                 terminal_reward_scale=args.terminal_reward_scale,
+                                 guided_reset_use_shadow_projection=args.shadow_projection)
                     )
                     env_idx += 1
             
@@ -2571,13 +3001,15 @@ def main():
                 log_progress("Falling back to DummyVecEnv on GPU 0 only...")
                 # Fallback: single GPU DummyVecEnv
                 env_fns = [
-                    make_env(args.seed + i, use_mock=False, phase2=is_phase2,
+                    make_env(args.seed + i, use_mock=False,
                              max_buildings=args.max_buildings, force_cpu=False, gpu_id=None,
                              scene_path=args.scene,
                              max_observation_dim=args.max_observation_dim,
-                             phase1_efficiency_bonus_scale=args.phase1_efficiency_bonus_scale,
-                             phase1_progressive_bonus_scale=args.phase1_progressive_bonus_scale,
-                             phase1_terminal_reward_scale=args.phase1_terminal_reward_scale)
+                             policy_observation_mode=resolved_policy_observation_mode,
+                             efficiency_bonus_scale=args.efficiency_bonus_scale,
+                             progressive_bonus_scale=args.progressive_bonus_scale,
+                             terminal_reward_scale=args.terminal_reward_scale,
+                             guided_reset_use_shadow_projection=args.shadow_projection)
                     for i in range(args.n_envs)
                 ]
                 vec_env = DummyVecEnv(env_fns)
@@ -2587,12 +3019,15 @@ def main():
         # Multiproc mode with CPU simulation (slower)
         print(f"Using SubprocVecEnv with {args.n_envs} parallel processes (CPU sunlight simulation)...")
         env_fns = [
-            make_env(args.seed + i, use_mock=False, phase2=is_phase2,
+            make_env(args.seed + i, use_mock=False,
                      max_buildings=args.max_buildings, force_cpu=True,
                      scene_path=args.scene,
-                     phase1_efficiency_bonus_scale=args.phase1_efficiency_bonus_scale,
-                     phase1_progressive_bonus_scale=args.phase1_progressive_bonus_scale,
-                     phase1_terminal_reward_scale=args.phase1_terminal_reward_scale)
+                     max_observation_dim=args.max_observation_dim,
+                     policy_observation_mode=resolved_policy_observation_mode,
+                     efficiency_bonus_scale=args.efficiency_bonus_scale,
+                     progressive_bonus_scale=args.progressive_bonus_scale,
+                     terminal_reward_scale=args.terminal_reward_scale,
+                     guided_reset_use_shadow_projection=args.shadow_projection)
             for i in range(args.n_envs)
         ]
         try:
@@ -2609,12 +3044,15 @@ def main():
         # Single process with GPU simulation (default)
         log_progress(f"Creating {args.n_envs} environment factories for single-process mode...")
         env_fns = [
-            make_env(args.seed + i, use_mock=False, phase2=is_phase2,
+            make_env(args.seed + i, use_mock=False,
                      max_buildings=args.max_buildings, force_cpu=False,
                      scene_path=args.scene,
-                     phase1_efficiency_bonus_scale=args.phase1_efficiency_bonus_scale,
-                     phase1_progressive_bonus_scale=args.phase1_progressive_bonus_scale,
-                     phase1_terminal_reward_scale=args.phase1_terminal_reward_scale)
+                     max_observation_dim=args.max_observation_dim,
+                     policy_observation_mode=resolved_policy_observation_mode,
+                     efficiency_bonus_scale=args.efficiency_bonus_scale,
+                     progressive_bonus_scale=args.progressive_bonus_scale,
+                     terminal_reward_scale=args.terminal_reward_scale,
+                     guided_reset_use_shadow_projection=args.shadow_projection)
             for i in range(args.n_envs)
         ]
         log_progress("Creating DummyVecEnv...")
@@ -2624,174 +3062,129 @@ def main():
     log_progress("Setting up TensorBoard writer...")
     # Set up TensorBoard writer AFTER SubprocVecEnv is created
     # (SummaryWriter has thread locks that can't be pickled)
+    from torch.utils.tensorboard import SummaryWriter
+
     tb_writer = SummaryWriter(log_dir=tb_dir)
     # NOTE: Setting tb_writer on class variables only affects the main process.
     # SubprocVecEnv workers won't see this (class variables don't sync across processes).
     # This is intentional - all TensorBoard logging happens in the callback (main process).
-    if is_phase2:
-        Phase2MonitorEnv.tb_writer = tb_writer
-    else:
-        EpisodeMonitorEnv.tb_writer = tb_writer
+    EpisodeMonitorEnv.tb_writer = tb_writer
     log_progress("TensorBoard writer set up")
     
-    # Create or load model
-    log_progress("Creating/loading model...")
-    policy_kwargs, resolved_feature_extractor, resolved_feature_dim, resolved_policy_hidden_dim = (
-        resolve_policy_kwargs(args)
-    )
+    # Create a fresh model for the training run.
+    log_progress("Creating model...")
     log_progress(
         "Policy config: "
+        f"stack={resolved_policy_stack}, "
+        f"type={resolved_policy_type}, "
+        f"observation_mode={resolved_policy_observation_mode}, "
         f"extractor={resolved_feature_extractor}, "
-        f"feature_dim={resolved_feature_dim}, "
-        f"policy_hidden_dim={resolved_policy_hidden_dim or 'legacy-default'}"
+        f"feature_dim={resolved_feature_dim or 'default'}, "
+        f"policy_hidden_dim={resolved_policy_hidden_dim or 'default'}"
     )
-    initial_curriculum = 1  # Default starting point
-    initial_best_buildings = 0
-    is_transfer_learning = False
-    
-    if args.load_model and os.path.exists(args.load_model):
-        log_progress(f"Loading model from {args.load_model}...")
-        model = MaskablePPO.load(args.load_model, env=vec_env)
-        # Update learning rate if specified
-        model.learning_rate = args.lr
-        log_progress("Model loaded successfully")
-        
-        # Transfer learning: determine initial curriculum target
-        if not is_phase2:  # Only for Phase 1 training
-            is_transfer_learning = True
-            
-            if args.initial_curriculum is not None:
-                # Manual override provided
-                initial_curriculum = args.initial_curriculum
-                initial_best_buildings = initial_curriculum
-                print(f"\nUsing manual initial curriculum target: {initial_curriculum}")
-            elif args.skip_pre_eval:
-                # Skip pre-evaluation, start from 1
-                initial_curriculum = 1
-                initial_best_buildings = 0
-                print(f"\nSkipping pre-evaluation, starting curriculum from: {initial_curriculum}")
-            else:
-                # Auto-detect via pre-evaluation
-                log_progress("Running pre-evaluation for transfer learning...")
-                initial_curriculum, initial_best_buildings = evaluate_pretrained_model(
-                    model_path=args.load_model,
-                    scene_path=args.scene,
-                    n_episodes=args.pre_eval_episodes,
-                    reliability_threshold=args.curriculum_threshold,  # Use same threshold as curriculum
-                    seed=args.seed,
-                    curriculum_band=args.curriculum_band,
-                    max_observation_dim=args.max_observation_dim,
-                )
-                log_progress(
-                    "Pre-evaluation complete. "
-                    f"Initial curriculum: {initial_curriculum}, "
-                    f"best observed: {initial_best_buildings}"
-                )
-    else:
-        log_progress("Creating new MaskablePPO model...")
-        model = MaskablePPO(
-            'MultiInputPolicy',
-            vec_env,
-            learning_rate=args.lr,
-            n_steps=args.n_steps,
-            batch_size=args.batch_size,
-            n_epochs=args.n_epochs,  # FIX: Use configurable n_epochs (default 4)
-            gamma=0.99,
-            gae_lambda=args.gae_lambda,
-            clip_range=0.2,
-            ent_coef=args.ent_coef,
-            vf_coef=0.5,
-            max_grad_norm=0.5,
-            verbose=1,
-            seed=args.seed,
-            tensorboard_log=None,
-            policy_kwargs=policy_kwargs,
-        )
-        log_progress("MaskablePPO model created successfully")
-    
-    # Set initial curriculum target for Phase 1 transfer learning
-    if not is_phase2 and initial_curriculum > 1:
-        log_progress(f"Setting initial curriculum target to {initial_curriculum}")
-        EpisodeMonitorEnv.curriculum_target = initial_curriculum
-        EpisodeMonitorEnv.best_buildings = initial_best_buildings
+    log_progress("Creating new MaskablePPO model...")
+    model = MaskablePPO(
+        resolved_policy_type,
+        vec_env,
+        learning_rate=args.lr,
+        n_steps=args.n_steps,
+        batch_size=args.batch_size,
+        n_epochs=args.n_epochs,  # FIX: Use configurable n_epochs (default 4)
+        gamma=0.99,
+        gae_lambda=args.gae_lambda,
+        clip_range=0.2,
+        ent_coef=args.ent_coef,
+        vf_coef=0.5,
+        max_grad_norm=0.5,
+        verbose=1,
+        seed=args.seed,
+        tensorboard_log=None,
+        policy_kwargs=policy_kwargs,
+    )
+    log_progress("MaskablePPO model created successfully")
     
     log_progress("Creating training callback...")
     # Create callback with output_dir for incremental history saving
-    if is_phase2:
-        callback = Phase2TerminationCallback(
-            save_dir=model_dir,
-            layouts_dir=layouts_dir,
-            save_freq=5000,
-            tb_writer=tb_writer,
-            verbose=1,
-            output_dir=output_dir,  # For incremental history saving
-            is_phase2=True,
-            history_save_freq=100,  # Save history every 100 episodes for Phase 2
-            scene_path=args.scene,  # For obstacle rendering
-        )
-        # Copy settings from environment class
-        callback.patience = Phase2MonitorEnv.patience
-        callback.max_buildings_target = Phase2MonitorEnv.max_buildings_target
-        callback.max_total_episodes = Phase2MonitorEnv.max_total_episodes
-    else:
-        callback = TerminationCallback(
-            save_dir=model_dir,
-            layouts_dir=layouts_dir,
-            save_freq=5000,
-            tb_writer=tb_writer,
-            verbose=1,
-            output_dir=output_dir,  # For incremental history saving
-            is_phase2=False,
-            history_save_freq=200,  # Save history every 200 episodes for Phase 1 (more frequent for reliability)
-            scene_path=args.scene,  # For obstacle rendering
-        )
-        # Set thresholds from args
-        callback.reliability_window = args.reliability_window
-        callback.curriculum_threshold = args.curriculum_threshold
-        callback.termination_threshold = args.termination_threshold
-        callback.early_reliability_window = args.early_reliability_window
-        callback.early_curriculum_threshold = args.early_curriculum_threshold
-        callback.early_curriculum_step = args.early_curriculum_step
-        callback.fast_start_target_max = args.fast_start_target_max
-        callback.near_frontier_gap = args.near_frontier_gap
-        callback.frontier_activation_buildings = args.frontier_activation_buildings
-        callback.early_target_lead = args.early_target_lead
-        callback.curriculum_band = args.curriculum_band
-        callback.near_target_bonus_scale = args.near_target_bonus_scale
-        callback.base_ent_coef = args.ent_coef
-        callback.current_ent_coef = args.ent_coef
-        callback.entropy_boost_threshold = args.entropy_boost_threshold
-        callback.frontier_extra_episodes = args.frontier_extra_episodes
-        callback.frontier_entropy_multiplier = args.frontier_entropy_multiplier
-        # Set stagnation parameters (for curriculum rollback, NOT termination)
-        callback.curriculum_stagnation_threshold = args.stagnation_threshold
-        callback.curriculum_grace_period = args.stagnation_grace
-        
-        # Set initial curriculum for transfer learning
-        if initial_curriculum > 1:
-            callback.curriculum_target = initial_curriculum
-            callback.best_buildings = initial_best_buildings
+    callback = TerminationCallback(
+        save_dir=model_dir,
+        layouts_dir=layouts_dir,
+        save_freq=5000,
+        tb_writer=tb_writer,
+        verbose=1,
+        output_dir=output_dir,  # For incremental history saving
+        history_save_freq=200,
+        scene_path=args.scene,
+    )
+    # Set thresholds from args
+    callback.controller_default_profile = args.controller_default_profile
+    callback.reliability_window = args.reliability_window
+    callback.curriculum_threshold = args.curriculum_threshold
+    callback.termination_threshold = args.termination_threshold
+    callback.early_reliability_window = args.early_reliability_window
+    callback.early_curriculum_threshold = args.early_curriculum_threshold
+    callback.early_curriculum_step = args.early_curriculum_step
+    callback.fast_start_target_max = args.fast_start_target_max
+    callback.near_frontier_gap = args.near_frontier_gap
+    callback.frontier_activation_buildings = args.frontier_activation_buildings
+    callback.early_target_lead = args.early_target_lead
+    callback.curriculum_band = args.curriculum_band
+    callback.near_target_bonus_scale = args.near_target_bonus_scale
+    callback.base_ent_coef = args.ent_coef
+    callback.current_ent_coef = args.ent_coef
+    callback.total_timesteps_target = args.total_timesteps_target
+    callback.entropy_boost_threshold = args.entropy_boost_threshold
+    callback.frontier_extra_episodes = args.frontier_extra_episodes
+    callback.frontier_entropy_multiplier = args.frontier_entropy_multiplier
+    callback.plateau_rescue_trigger_episodes = args.plateau_rescue_trigger_episodes
+    callback.plateau_rescue_duration = args.plateau_rescue_duration
+    callback.plateau_rescue_curriculum_success_max = (
+        args.plateau_rescue_curriculum_success_max
+    )
+    callback.plateau_rescue_near_target_min = args.plateau_rescue_near_target_min
+    callback.plateau_rescue_entropy_multiplier = args.plateau_rescue_entropy_multiplier
+    callback.plateau_rescue_guided_exploration_prob = (
+        args.plateau_rescue_guided_exploration_prob
+    )
+    callback.plateau_rescue_guided_frontier_multiplier = (
+        args.plateau_rescue_guided_frontier_multiplier
+    )
+    callback.plateau_rescue_reference_similarity_bonus = (
+        args.plateau_rescue_reference_similarity_bonus
+    )
+    callback.plateau_rescue_near_target_bonus_scale = (
+        args.plateau_rescue_near_target_bonus_scale
+    )
+    callback.plateau_rescue_replay_candidates = args.plateau_rescue_replay_candidates
+    # Set stagnation parameters (for curriculum rollback, NOT termination)
+    callback.curriculum_stagnation_threshold = args.stagnation_threshold
+    callback.curriculum_grace_period = args.stagnation_grace
 
-        # Ensure worker processes receive the full curriculum/reward config before learning.
-        sync_config = callback._get_worker_curriculum_config()
-        try:
-            vec_env.env_method(
-                'sync_curriculum_state',
-                callback.curriculum_target,
-                callback.best_buildings,
-                sync_config,
-            )
-            callback._verify_worker_curriculum_sync(vec_env, sync_config)
-        except Exception as e:
-            raise RuntimeError(
-                "Initial curriculum config sync failed; refusing to continue with stale worker state."
-            ) from e
+    # Ensure worker processes receive the full curriculum/reward config before learning.
+    sync_config = callback._get_worker_curriculum_config()
+    try:
+        vec_env.env_method(
+            'sync_curriculum_state',
+            callback.curriculum_target,
+            callback.best_buildings,
+            sync_config,
+        )
+        callback._verify_worker_curriculum_sync(vec_env, sync_config)
+    except Exception as e:
+        raise RuntimeError(
+            "Initial curriculum config sync failed; refusing to continue with stale worker state."
+        ) from e
     
     # Save config with comprehensive metadata INCLUDING ALL DEFAULTS
     # This ensures reproducibility even when defaults change between versions
     config = {
         # Explicitly save ALL hyperparameters with their actual values (not just non-defaults)
-        'patience': args.patience,
+        'rollout_profile_requested': args.rollout_profile,
+        'rollout_profile_resolved': args.rollout_profile_resolved,
+        'rollout_profile_reason': args.rollout_profile_reason,
+        'rollout_profile_description': args.rollout_profile_description,
+        'controller_default_profile': args.controller_default_profile,
+        'controller_default_description': args.controller_default_description,
+        'scene_max_dimension': args.scene_max_dimension,
         'n_envs': args.n_envs,
         'seed': args.seed,
         'lr': args.lr,
@@ -2803,7 +3196,7 @@ def main():
         'n_epochs': args.n_epochs,
         'multiproc': args.multiproc,
         'worker_gpus': args.worker_gpus,
-        # Curriculum learning parameters (Phase 1)
+        # Curriculum learning parameters
         'curriculum_threshold': args.curriculum_threshold,
         'early_curriculum_threshold': args.early_curriculum_threshold,
         'termination_threshold': args.termination_threshold,
@@ -2839,43 +3232,49 @@ def main():
         'early_guided_episode_budget': args.early_guided_episode_budget,
         'early_similarity_placement_budget': args.early_similarity_placement_budget,
         'early_guidance_decay_floor': args.early_guidance_decay_floor,
-        'phase1_efficiency_bonus_scale': args.phase1_efficiency_bonus_scale,
-        'phase1_progressive_bonus_scale': args.phase1_progressive_bonus_scale,
-        'phase1_terminal_reward_scale': args.phase1_terminal_reward_scale,
+        'plateau_rescue_trigger_episodes': args.plateau_rescue_trigger_episodes,
+        'plateau_rescue_duration': args.plateau_rescue_duration,
+        'plateau_rescue_curriculum_success_max': args.plateau_rescue_curriculum_success_max,
+        'plateau_rescue_near_target_min': args.plateau_rescue_near_target_min,
+        'plateau_rescue_entropy_multiplier': args.plateau_rescue_entropy_multiplier,
+        'plateau_rescue_guided_exploration_prob': args.plateau_rescue_guided_exploration_prob,
+        'plateau_rescue_guided_frontier_multiplier': (
+            args.plateau_rescue_guided_frontier_multiplier
+        ),
+        'plateau_rescue_reference_similarity_bonus': (
+            args.plateau_rescue_reference_similarity_bonus
+        ),
+        'plateau_rescue_near_target_bonus_scale': (
+            args.plateau_rescue_near_target_bonus_scale
+        ),
+        'plateau_rescue_replay_candidates': args.plateau_rescue_replay_candidates,
+        'efficiency_bonus_scale': args.efficiency_bonus_scale,
+        'progressive_bonus_scale': args.progressive_bonus_scale,
+        'terminal_reward_scale': args.terminal_reward_scale,
         # Stagnation parameters - EXPLICITLY SAVE THESE (was missing before)
         'stagnation_threshold': args.stagnation_threshold,
         'stagnation_grace': args.stagnation_grace,
-        # Phase 2 parameters
-        'phase2': args.phase2,
         'max_buildings': args.max_buildings,
-        'max_episodes': args.max_episodes,
-        'load_model': args.load_model,
-        'from_scratch': args.from_scratch,
         # Scene configuration
         'scene': args.scene,
         'max_observation_dim': args.max_observation_dim,
+        'final_inference_episodes': args.final_inference_episodes,
+        'final_inference_top_k': args.final_inference_top_k,
+        'policy_stack': resolved_policy_stack,
+        'policy_stack_reason': resolved_policy_stack_reason,
+        'policy_type': resolved_policy_type,
+        'policy_observation_mode': resolved_policy_observation_mode,
         'feature_extractor': resolved_feature_extractor,
         'feature_dim': resolved_feature_dim,
         'policy_hidden_dim': resolved_policy_hidden_dim,
-        # Transfer learning parameters
-        'initial_curriculum': args.initial_curriculum,
-        'pre_eval_episodes': args.pre_eval_episodes,
-        'skip_pre_eval': args.skip_pre_eval,
-        'is_transfer_learning': is_transfer_learning,
-        'initial_curriculum_used': initial_curriculum,
-        'initial_best_buildings_used': initial_best_buildings,
         # Derived/computed values
         'output_dir': output_dir,
-        'phase': 2 if is_phase2 else 1,
+        'training_mode': 'single',
     }
-    
-    if is_phase2:
-        config['termination_condition'] = f"{args.patience} completed episodes without quality improvement"
-    else:
-        config['termination_condition'] = (
-            f"Reliability-based: {args.termination_threshold*100:.0f}% of last "
-            f"{args.reliability_window} episodes must reach the current best building count or higher"
-        )
+    config['termination_condition'] = (
+        f"Reliability-based: {args.termination_threshold*100:.0f}% of last "
+        f"{args.reliability_window} episodes must reach the current best building count or higher"
+    )
     
     # Add metadata for reproducibility and debugging
     config['_metadata'] = {
@@ -2902,19 +3301,18 @@ def main():
         print(f"  Warning: Could not render initial scene: {e}\n")
     
     print("Starting training...\n")
-    if is_phase2:
-        print(f"Optimizing layout quality for {args.max_buildings} buildings.")
-        print(f"Only episodes reaching {args.max_buildings} buildings count for convergence.\n")
-    else:
-        print(
-            f"Monitoring every episode. Will stop when {args.termination_threshold*100:.0f}% of last "
-            f"{args.reliability_window} episodes reach the current best building count or higher.\n"
-        )
+    print(
+        f"Monitoring every episode. Will stop when {args.termination_threshold*100:.0f}% of last "
+        f"{args.reliability_window} episodes reach the current best building count or higher.\n"
+    )
     
     start_time = time.time()
     interrupted = False
+    training_error: Optional[BaseException] = None
+    final_summary: Optional[Dict[str, Any]] = None
     history_saved = False  # Flag to prevent duplicate saves of episode history
     signal_received = None  # Track which signal was received (if any)
+    total_timesteps_target = args.total_timesteps_target
     
     # Reset global shutdown flags before training starts
     global _shutdown_event, _shutdown_signal, _training_started, _shutdown_force_exit_timer
@@ -2939,7 +3337,6 @@ def main():
             lock_acquired = _history_save_lock.acquire(blocking=False)
             if not lock_acquired:
                 # Another thread is saving, wait a moment and check if already saved
-                import time
                 time.sleep(0.1)
                 if history_saved:
                     return True  # Lock NOT acquired, early return
@@ -2954,7 +3351,15 @@ def main():
             
             # Try to save episode history
             try:
-                result = save_episode_history(output_dir, callback, is_phase2, model, interrupted=True)
+                result = save_episode_history(
+                    output_dir,
+                    callback,
+                    model,
+                    run_status="interrupted",
+                    completion_reason="signal_cleanup",
+                    objective_achieved=False,
+                    status_detail="Emergency cleanup triggered during shutdown",
+                )
                 if result:
                     history_saved = True
                     print("  ✓ Episode history saved successfully")
@@ -3054,13 +3459,12 @@ def main():
             os.makedirs(output_dir, exist_ok=True)
             
             initial_history_data = {
-                'phase': 2 if is_phase2 else 1,
                 'status': 'started',
                 'saved_at': datetime.now().isoformat(),
                 'total_episodes': 0,
-                'best_buildings': 0 if not is_phase2 else None,
-                'best_quality': 0.0 if is_phase2 else None,
-                'curriculum_target': 1 if not is_phase2 else None,
+                'training_mode': 'single',
+                'best_buildings': 0,
+                'curriculum_target': 1,
                 'config': config,  # Include full config for reproducibility
             }
             history_path = os.path.join(output_dir, "episode_history.json")
@@ -3074,7 +3478,6 @@ def main():
         
         # NOW mark training as started - signals will be processed after this
         _training_started = True
-        total_timesteps_target = 100_000_000
         learn_chunk_timesteps = max(args.n_envs * args.n_steps, 1)
         log_progress("Training loop starting (signals will now be processed)...")
         log_progress(
@@ -3103,6 +3506,9 @@ def main():
         # From signal handler - cleanup already done, just mark interrupted
         interrupted = True
         # Don't re-raise - let finally block complete and then exit gracefully
+    except Exception as exc:
+        training_error = exc
+        raise
     finally:
         # Restore original signal handlers
         signal.signal(signal.SIGTERM, original_sigterm)
@@ -3119,27 +3525,46 @@ def main():
         
         training_time = time.time() - start_time
         
+        outcome = determine_training_outcome(
+            interrupted=interrupted,
+            signal_received=signal_received,
+            failure=training_error,
+            termination_triggered=callback.termination_triggered,
+            termination_reason=callback.training_stop_reason,
+            num_timesteps=int(model.num_timesteps),
+            total_timesteps_target=total_timesteps_target,
+        )
+
         # Final summary - use callback's values (source of truth for SubprocVecEnv)
-        print("\n" + "="*70)
-        status = "INTERRUPTED" if interrupted else "COMPLETE"
-        if is_phase2:
-            print(f"PHASE 2 TRAINING {status}")
-            print("="*70)
-            print(f"Best quality achieved: {callback.best_quality:.4f}")
-            print(f"  Sunlight score: {callback.best_quality_details.get('sunlight_score', 0):.4f}")
-            print(f"  Distribution score: {callback.best_quality_details.get('distribution_score', 0):.4f}")
-            print(f"Completed episodes: {callback.completed_episodes}")
-            print(f"Total episodes: {callback.total_episodes}")
-        else:
-            print(f"PHASE 1 TRAINING {status}")
-            print("="*70)
-            print(f"Best buildings achieved: {callback.best_buildings}")
-            print(f"Total episodes: {callback.total_episodes}")
-        
-        print(f"Total timesteps: {model.num_timesteps:,}")
-        print(f"Training time: {training_time/60:.1f} minutes")
-        print(f"Models saved to: {model_dir}/")
-        print("="*70)
+        print("\n" + "="*70, flush=True)
+        print(f"TRAINING {outcome['banner_status']}", flush=True)
+        print("="*70, flush=True)
+        print(f"Best buildings achieved: {callback.best_buildings}", flush=True)
+        print(f"Total episodes: {callback.total_episodes}", flush=True)
+        print(f"Total timesteps: {model.num_timesteps:,}", flush=True)
+        print(f"Training time: {training_time/60:.1f} minutes", flush=True)
+        print(f"Run status: {outcome['status']}", flush=True)
+        print(f"Completion reason: {outcome['completion_reason']}", flush=True)
+        print(
+            "Objective achieved: "
+            f"{'yes' if outcome['objective_achieved'] else 'no'}",
+            flush=True,
+        )
+        print(
+            f"Recent curriculum success: {callback.last_curriculum_success_pct*100:.1f}% "
+            f"at target {callback.curriculum_target}",
+            flush=True,
+        )
+        print(
+            f"Recent best success: {callback.last_best_success_pct*100:.1f}% "
+            f"at best {callback.best_buildings} "
+            f"(goal: {callback.termination_threshold*100:.0f}%)",
+            flush=True,
+        )
+        if outcome.get("status_detail"):
+            print(f"Status detail: {outcome['status_detail']}", flush=True)
+        print(f"Models saved to: {model_dir}/", flush=True)
+        print("="*70, flush=True)
         
         # Save episode history (retry if not already saved successfully by emergency cleanup)
         # Use thread-safe lock to prevent race with signal handler
@@ -3148,13 +3573,37 @@ def main():
             if not history_saved:
                 print("\nSaving episode history...")
                 try:
-                    result = save_episode_history(output_dir, callback, is_phase2, model, interrupted=interrupted)
+                    result = save_episode_history(
+                        output_dir,
+                        callback,
+                        model,
+                        run_status=outcome["status"],
+                        completion_reason=outcome["completion_reason"],
+                        objective_achieved=outcome["objective_achieved"],
+                        status_detail=outcome.get("status_detail"),
+                    )
                     if result:
                         history_saved = True
                     else:
                         print("WARNING: Episode history save returned False")
                 except Exception as e:
                     print(f"WARNING: Failed to save episode history in finally block: {e}")
+
+        try:
+            final_summary = build_training_summary(
+                callback,
+                total_timesteps=int(model.num_timesteps),
+                total_timesteps_target=total_timesteps_target,
+                run_status=outcome["status"],
+                completion_reason=outcome["completion_reason"],
+                objective_achieved=outcome["objective_achieved"],
+                final_best_model_saved=bool(callback.final_best_model_saved),
+                training_time_seconds=training_time,
+                status_detail=outcome.get("status_detail"),
+            )
+            write_training_summary(model_dir, final_summary)
+        except Exception as e:
+            print(f"WARNING: Failed to write final training summary: {e}")
         
         # Close TensorBoard writer (moved inside finally for proper cleanup on signals)
         if tb_writer:
@@ -3176,43 +3625,78 @@ def main():
     from utils.visualize import generate_final_layouts
     
     best_model_path = os.path.join(model_dir, "best_model.zip")
-    if os.path.exists(best_model_path):
-        print("\nGenerating 10 final layout diagrams...")
-        if is_phase2:
-            max_b = args.max_buildings
-        else:
-            # Phase 1: use best_buildings from callback (source of truth)
-            max_b = callback.best_buildings
-        
-        generate_final_layouts(
-            model_path=best_model_path,
-            output_dir=layouts_dir,
-            n_layouts=10,
-            max_buildings=max_b,
-            use_mock=False,  # Use real simulation for final layouts
-            seed=args.seed,
-            scene_path=args.scene,
+    if args.final_inference_episodes <= 0:
+        print("\nSkipping final inference because --final-inference-episodes is 0.")
+        if final_summary is not None:
+            final_summary = attach_final_inference_summary(
+                final_summary,
+                requested_episodes=args.final_inference_episodes,
+                requested_top_k=args.final_inference_top_k,
+                generated=False,
+                reason="disabled",
+            )
+            write_training_summary(model_dir, final_summary)
+    elif os.path.exists(best_model_path):
+        print(
+            f"\nRunning {args.final_inference_episodes} final inference candidates "
+            f"and saving the top {args.final_inference_top_k} scored layouts..."
         )
-        print(f"Layout diagrams saved to: {layouts_dir}")
+        try:
+            final_layout_summary = generate_final_layouts(
+                model_path=best_model_path,
+                output_dir=layouts_dir,
+                n_layouts=args.final_inference_episodes,
+                top_k=args.final_inference_top_k,
+                max_buildings=args.max_buildings,
+                use_mock=False,  # Use real simulation for final layouts
+                seed=args.seed,
+                scene_path=args.scene,
+                policy_observation_mode=resolved_policy_observation_mode,
+                max_observation_dim=args.max_observation_dim,
+                deterministic=False,
+            )
+            print(f"Layout diagrams saved to: {layouts_dir}")
+            if final_summary is not None:
+                final_summary = attach_final_inference_summary(
+                    final_summary,
+                    requested_episodes=args.final_inference_episodes,
+                    requested_top_k=args.final_inference_top_k,
+                    generated=True,
+                    layout_summary=final_layout_summary,
+                    reason="completed",
+                )
+                write_training_summary(model_dir, final_summary)
+        except Exception as e:
+            print(f"\nWarning: Final inference generation failed: {e}")
+            if final_summary is not None:
+                final_summary = attach_final_inference_summary(
+                    final_summary,
+                    requested_episodes=args.final_inference_episodes,
+                    requested_top_k=args.final_inference_top_k,
+                    generated=False,
+                    reason="generation_failed",
+                    error=str(e),
+                )
+                write_training_summary(model_dir, final_summary)
     else:
         print(f"\nWarning: Best model not found at {best_model_path}")
+        if final_summary is not None:
+            final_summary = attach_final_inference_summary(
+                final_summary,
+                requested_episodes=args.final_inference_episodes,
+                requested_top_k=args.final_inference_top_k,
+                generated=False,
+                reason="best_model_missing",
+            )
+            write_training_summary(model_dir, final_summary)
     
-    # Return appropriate result - use callback values (source of truth)
-    if is_phase2:
-        return callback.best_quality, callback.best_layout, output_dir
-    else:
-        return callback.best_buildings, output_dir
+    return callback.best_buildings, output_dir
 
 
 if __name__ == '__main__':
     result = main()
-    if isinstance(result, tuple) and len(result) == 3:
-        # Phase 2 result
-        quality, layout, output_dir = result
-        print(f"\nPhase 2 Final: Quality={quality:.4f}, Layout={layout}")
-    elif isinstance(result, tuple) and len(result) == 2:
-        # Phase 1 result
+    if isinstance(result, tuple) and len(result) == 2:
         best_buildings, output_dir = result
-        print(f"\nPhase 1 Final: {best_buildings} buildings")
+        print(f"\nFinal: {best_buildings} buildings")
     else:
         print(f"\nFinal result: {result}")

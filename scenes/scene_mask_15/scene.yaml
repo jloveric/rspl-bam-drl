@@ -1,0 +1,21 @@
+# Mask Scene 15: Full site with horizontal parallelogram cutout
+# =============================================================================
+# Source geometry: coordinate.json id 14
+# A wide slanted horizontal strip is removed across the site, producing a top
+# and bottom region separated by a diagonal band.
+# =============================================================================
+
+name: "mask_scene_15"
+description: "Full 400x400 site with a horizontal parallelogram cutout band"
+
+site:
+  width: 400
+  height: 400
+
+cutouts:
+  - - [0, 125]
+    - [400, 225]
+    - [400, 275]
+    - [0, 175]
+
+obstacles: []

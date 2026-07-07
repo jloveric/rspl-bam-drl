@@ -1,0 +1,21 @@
+# Mask Scene 12: Full site with large central rectangular cutout
+# =============================================================================
+# Source geometry: coordinate.json id 11
+# The 400x400 site remains available except for a larger 150x150 hole removed
+# from the center.
+# =============================================================================
+
+name: "mask_scene_12"
+description: "Full 400x400 site with a central 150x150 rectangular cutout"
+
+site:
+  width: 400
+  height: 400
+
+cutouts:
+  - - [125, 125]
+    - [275, 125]
+    - [275, 275]
+    - [125, 275]
+
+obstacles: []

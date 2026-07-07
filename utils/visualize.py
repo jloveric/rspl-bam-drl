@@ -5,15 +5,29 @@ Functions for visualizing building layouts, sunlight maps, and training progress
 """
 import json
 import os
+import random
+import sys
 import time
+from pathlib import Path
 from typing import List, Tuple, Optional, Dict, Any, Union
 
+import envs.building_layout_env as building_layout_module
+from gymnasium import spaces
 import numpy as np
 import matplotlib.pyplot as plt
+import sb3_contrib
+import torch
+from envs.sunlight_wrapper import SunlightSimulator
+from matplotlib.gridspec import GridSpec
 from matplotlib.patches import Rectangle, FancyBboxPatch, Polygon
 from matplotlib.collections import PatchCollection
 import matplotlib.colors as mcolors
 from matplotlib.colors import LinearSegmentedColormap, Normalize
+from sb3_contrib.common import wrappers as sb3_wrappers
+from scipy.ndimage import binary_erosion
+
+from utils.sb3_compat import ensure_maskable_categorical_simplex_patch
+from utils.scene_loader import Scene, load_scene
 
 
 # =============================================================================
@@ -25,11 +39,15 @@ BUILDING_DEPTH = 16      # North-South dimension in meters
 # Default site dimensions (can be overridden per-scene)
 DEFAULT_SITE_WIDTH = 200   # Site width in meters
 DEFAULT_SITE_HEIGHT = 200  # Site height in meters
+BOUNDARY_EPSILON = 0.5
+SCENE_MASK_FILL_COLOR = "#808080"
+SCENE_MASK_BORDER_COLOR = "#000000"
+SCENE_MASK_BORDER_WIDTH = 3.0
 # =============================================================================
 
-# region agent log helpers
-DEBUG_LOG_PATH = "/mnt/project_modelware_roce/zhaojian/lizikang/Building_sunlight/building_sunlight/.cursor/debug-ede02f.log"
-DEBUG_SESSION_ID = "ede02f"
+# region optional debug log helpers
+DEBUG_LOG_PATH = os.environ.get("BUILDING_SUNLIGHT_DEBUG_LOG", "")
+DEBUG_SESSION_ID = os.environ.get("BUILDING_SUNLIGHT_DEBUG_SESSION", "visualize")
 
 
 def _append_debug_log(
@@ -40,6 +58,8 @@ def _append_debug_log(
     data: Dict[str, Any],
 ) -> None:
     """Append a single NDJSON debug entry for this investigation."""
+    if not DEBUG_LOG_PATH:
+        return
     payload = {
         "sessionId": DEBUG_SESSION_ID,
         "runId": run_id,
@@ -68,11 +88,282 @@ def _parse_building(
     return int(x), int(y), 0.0
 
 
+def serialize_layout_for_summary(
+    buildings: List[Union[Tuple[int, int], Tuple[int, int, float]]],
+) -> List[Union[Tuple[int, int], Tuple[int, int, float]]]:
+    """Normalize layout entries while preserving rotation when present."""
+    serialized: List[Union[Tuple[int, int], Tuple[int, int, float]]] = []
+    for building in buildings:
+        if len(building) >= 3:
+            serialized.append(
+                (int(building[0]), int(building[1]), float(building[2]))
+            )
+        else:
+            serialized.append((int(building[0]), int(building[1])))
+    return serialized
+
+
 def _serialize_layout_for_summary(
     buildings: List[Union[Tuple[int, int], Tuple[int, int, float]]],
-) -> List[Tuple[int, int]]:
-    """Normalize layout entries to position-only tuples for new summaries."""
-    return [(int(building[0]), int(building[1])) for building in buildings]
+) -> List[Union[Tuple[int, int], Tuple[int, int, float]]]:
+    """Backward-compatible wrapper for serialized layout summaries."""
+    return serialize_layout_for_summary(buildings)
+
+
+def _resolve_top_k_count(n_layouts: int, top_k: Optional[int]) -> int:
+    """Clamp the requested saved-layout count to the evaluated candidate count."""
+    if n_layouts <= 0:
+        raise ValueError("n_layouts must be >= 1")
+    if top_k is None:
+        return n_layouts
+    if top_k <= 0:
+        raise ValueError("top_k must be >= 1 when provided")
+    return min(n_layouts, top_k)
+
+
+def _inference_result_sort_key(result: Dict[str, Any]) -> Tuple[float, int, int]:
+    """Sort higher-quality results first, then more buildings, then earlier episodes."""
+    return (
+        -float(result["quality"]),
+        -int(result["num_buildings"]),
+        int(result["episode"]),
+    )
+
+
+def _serialize_inference_result(
+    result: Dict[str, Any],
+    *,
+    rank: Optional[int] = None,
+    render_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Convert an in-memory inference result into a JSON-safe summary payload."""
+    serialized = {
+        "episode": int(result["episode"]),
+        "buildings": serialize_layout_for_summary(result["buildings"]),
+        "num_buildings": int(result["num_buildings"]),
+        "quality": float(result["quality"]),
+        "details": result["details"],
+    }
+    if "boundary_clearance_valid" in result:
+        serialized["boundary_clearance_valid"] = bool(
+            result["boundary_clearance_valid"]
+        )
+    if "boundary_clearance_reason" in result:
+        serialized["boundary_clearance_reason"] = result["boundary_clearance_reason"]
+    if "boundary_failing_building_index" in result:
+        serialized["boundary_failing_building_index"] = result[
+            "boundary_failing_building_index"
+        ]
+    if "boundary_failing_building" in result:
+        serialized["boundary_failing_building"] = result["boundary_failing_building"]
+    if "geometry_valid" in result:
+        serialized["geometry_valid"] = bool(result["geometry_valid"])
+    if "geometry_validation_reason" in result:
+        serialized["geometry_validation_reason"] = result[
+            "geometry_validation_reason"
+        ]
+    if "geometry_failing_building_index" in result:
+        serialized["geometry_failing_building_index"] = result[
+            "geometry_failing_building_index"
+        ]
+    if "geometry_failing_building" in result:
+        serialized["geometry_failing_building"] = result["geometry_failing_building"]
+    if rank is not None:
+        serialized["rank"] = int(rank)
+    if render_path is not None:
+        serialized["render_path"] = render_path
+    return serialized
+
+
+def resolve_model_observation_spec(
+    model: Any,
+    requested_policy_observation_mode: str,
+    requested_max_observation_dim: Optional[int],
+) -> Tuple[str, Optional[int]]:
+    """Infer the observation format and spatial size expected by the loaded model."""
+    observation_space = getattr(model, "observation_space", None)
+    resolved_policy_observation_mode = requested_policy_observation_mode
+    resolved_max_observation_dim = requested_max_observation_dim
+    spatial_space: Optional[spaces.Box] = None
+
+    if isinstance(observation_space, spaces.Dict):
+        candidate_space = observation_space.spaces.get("spatial")
+        if isinstance(candidate_space, spaces.Box):
+            spatial_space = candidate_space
+            resolved_policy_observation_mode = "multi-input"
+    elif isinstance(observation_space, spaces.Box):
+        spatial_space = observation_space
+        resolved_policy_observation_mode = "spatial"
+
+    if spatial_space is not None and len(spatial_space.shape) >= 3:
+        resolved_max_observation_dim = int(
+            max(spatial_space.shape[-2], spatial_space.shape[-1])
+        )
+
+    return resolved_policy_observation_mode, resolved_max_observation_dim
+
+
+def _resolve_model_observation_spec(
+    model: Any,
+    requested_policy_observation_mode: str,
+    requested_max_observation_dim: Optional[int],
+) -> Tuple[str, Optional[int]]:
+    """Backward-compatible wrapper for model observation inference."""
+    return resolve_model_observation_spec(
+        model=model,
+        requested_policy_observation_mode=requested_policy_observation_mode,
+        requested_max_observation_dim=requested_max_observation_dim,
+    )
+
+
+def normalize_building_tuple(
+    building: Union[Tuple[int, int], Tuple[int, int, float]]
+) -> Tuple[int, int, float]:
+    """Normalize one layout entry to ``(x, y, rotation_deg)``."""
+    if len(building) >= 3:
+        return int(building[0]), int(building[1]), float(building[2])
+    return int(building[0]), int(building[1]), 0.0
+
+
+def compute_scene_constraint_summary(scene: Scene) -> Dict[str, Any]:
+    """Summarize raw buildable area and footprint-safe center area for a scene."""
+    buildable_mask = scene.get_buildable_mask()
+    center_safe_mask = binary_erosion(
+        buildable_mask,
+        structure=np.ones((BUILDING_DEPTH + 1, BUILDING_WIDTH), dtype=bool),
+    )
+    site_area_cells = int(scene.site_width * scene.site_height)
+    buildable_area_cells = int(np.count_nonzero(buildable_mask))
+    center_safe_area_cells = int(np.count_nonzero(center_safe_mask))
+    return {
+        "site_area_cells": site_area_cells,
+        "buildable_area_cells": buildable_area_cells,
+        "center_safe_area_cells": center_safe_area_cells,
+        "buildable_area_pct": (100.0 * buildable_area_cells / site_area_cells),
+        "center_safe_area_pct": (100.0 * center_safe_area_cells / site_area_cells),
+        "boundary_constraint_mode": "full_footprint_must_stay_inside_scene_mask",
+    }
+
+
+def validate_layout_boundary_clearance(
+    env: Any,
+    buildings: List[Union[Tuple[int, int], Tuple[int, int, float]]],
+) -> Dict[str, Any]:
+    """Validate that no inferred footprint crosses the site or scenario boundary."""
+    for building_idx, building in enumerate(buildings, start=1):
+        x, y, rotation_deg = normalize_building_tuple(building)
+        corners = env._get_rotated_corners(x, y, rotation_deg)
+        min_x, max_x, min_y, max_y = env._compute_aabb(corners)
+        if (
+            min_x < -BOUNDARY_EPSILON
+            or max_x > env.site_width + BOUNDARY_EPSILON
+            or min_y < -BOUNDARY_EPSILON
+            or max_y > env.site_height + BOUNDARY_EPSILON
+        ):
+            return {
+                "valid": False,
+                "reason": "out_of_bounds",
+                "failing_building_index": building_idx,
+                "failing_building": [x, y, rotation_deg],
+            }
+        if not env._footprint_within_scene_mask(corners):
+            return {
+                "valid": False,
+                "reason": "scene_mask_violation",
+                "failing_building_index": building_idx,
+                "failing_building": [x, y, rotation_deg],
+            }
+    return {
+        "valid": True,
+        "reason": None,
+        "failing_building_index": None,
+        "failing_building": None,
+    }
+
+
+def validate_layout_geometry(
+    env: Any,
+    buildings: List[Union[Tuple[int, int], Tuple[int, int, float]]],
+) -> Dict[str, Any]:
+    """Validate the full geometric legality of one inferred layout."""
+    env.buildings = []
+    for building_idx, building in enumerate(buildings, start=1):
+        x, y, rotation_deg = normalize_building_tuple(building)
+        is_valid, reason = env._check_placement_validity(x, y, rotation_deg)
+        if not is_valid:
+            return {
+                "valid": False,
+                "reason": reason,
+                "failing_building_index": building_idx,
+                "failing_building": [x, y, rotation_deg],
+            }
+        env.buildings.append((x, y, rotation_deg))
+    return {
+        "valid": True,
+        "reason": None,
+        "failing_building_index": None,
+        "failing_building": None,
+    }
+
+
+def annotate_result_validations(
+    *,
+    scene_path: Optional[str],
+    policy_observation_mode: str,
+    max_observation_dim: Optional[int],
+    results: List[Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Validate inferred layouts before ranking and split valid vs rejected candidates."""
+    validation_env = building_layout_module.BuildingLayoutEnv(
+        use_mock_simulation=True,
+        max_buildings=None,
+        max_observation_dim=max_observation_dim,
+        policy_observation_mode=policy_observation_mode,
+        scene_path=scene_path,
+    )
+    try:
+        valid_results: List[Dict[str, Any]] = []
+        rejected_results: List[Dict[str, Any]] = []
+        annotated_results: List[Dict[str, Any]] = []
+        for result in results:
+            annotated_result = dict(result)
+            boundary_validation = validate_layout_boundary_clearance(
+                validation_env,
+                annotated_result["buildings"],
+            )
+            geometry_validation = validate_layout_geometry(
+                validation_env,
+                annotated_result["buildings"],
+            )
+            annotated_result["boundary_clearance_valid"] = bool(
+                boundary_validation["valid"]
+            )
+            annotated_result["boundary_clearance_reason"] = boundary_validation["reason"]
+            annotated_result["boundary_failing_building_index"] = boundary_validation[
+                "failing_building_index"
+            ]
+            annotated_result["boundary_failing_building"] = boundary_validation[
+                "failing_building"
+            ]
+            annotated_result["geometry_valid"] = bool(geometry_validation["valid"])
+            annotated_result["geometry_validation_reason"] = geometry_validation["reason"]
+            annotated_result["geometry_failing_building_index"] = geometry_validation[
+                "failing_building_index"
+            ]
+            annotated_result["geometry_failing_building"] = geometry_validation[
+                "failing_building"
+            ]
+            annotated_results.append(annotated_result)
+            if (
+                annotated_result["boundary_clearance_valid"]
+                and annotated_result["geometry_valid"]
+            ):
+                valid_results.append(annotated_result)
+            else:
+                rejected_results.append(annotated_result)
+        return valid_results, rejected_results, annotated_results
+    finally:
+        validation_env.close()
 
 
 def _get_rotated_corners(x: float, y: float, rotation_deg: float) -> np.ndarray:
@@ -452,7 +743,11 @@ def create_layout_animation(
     try:
         from matplotlib.animation import FuncAnimation, PillowWriter
     except ImportError:
-        print("Animation requires PIL. Install with: pip install Pillow")
+        print(
+            "Animation requires PIL. Install with: "
+            "pip install -i https://pypi.tuna.tsinghua.edu.cn/simple "
+            "--trusted-host pypi.tuna.tsinghua.edu.cn Pillow"
+        )
         return
     
     fig, ax = plt.subplots(figsize=(10, 10))
@@ -713,6 +1008,7 @@ def visualize_layout_with_quality(
     quality_details: Dict[str, float],
     sunlight_map: Optional[np.ndarray] = None,
     obstacles: Optional[List[Any]] = None,
+    scene_mask: Optional[np.ndarray] = None,
     save_path: Optional[str] = None,
     title: Optional[str] = None,
     show: bool = False,
@@ -731,6 +1027,9 @@ def visualize_layout_with_quality(
         quality_details: Dictionary with quality scores (sunlight_score, distribution_score, combined_score)
         sunlight_map: Optional 2D array of sunlight duration values (normalized 0-1)
         obstacles: Optional list of Obstacle objects to render (from scene)
+        scene_mask: Optional boolean buildable-area mask. False regions are rendered
+                    as neutral unavailable areas with a border so cutouts and
+                    boundaries remain visible.
         save_path: Path to save the figure
         title: Plot title
         show: Whether to display the plot
@@ -741,9 +1040,6 @@ def visualize_layout_with_quality(
     Returns:
         Matplotlib figure if show=False, else None
     """
-    from matplotlib.gridspec import GridSpec
-    import matplotlib.cm as cm
-    
     # Create figure with GridSpec: main plot (left) + narrow info panel (right)
     fig = plt.figure(figsize=figsize)
     gs = GridSpec(1, 2, width_ratios=[6, 1], wspace=0.01)
@@ -772,6 +1068,37 @@ def visualize_layout_with_quality(
         )
     else:
         ax_main.set_facecolor('#2a2a3a')
+
+    if scene_mask is not None:
+        if scene_mask.shape != (site_height, site_width):
+            raise ValueError(
+                f"scene_mask shape {scene_mask.shape} does not match "
+                f"site dimensions {(site_height, site_width)}"
+            )
+        masked_cells = ~scene_mask
+        unavailable_rgba = np.zeros((site_height, site_width, 4), dtype=np.float32)
+        unavailable_rgba[masked_cells] = mcolors.to_rgba(
+            SCENE_MASK_FILL_COLOR,
+            alpha=1.0,
+        )
+        ax_main.imshow(
+            unavailable_rgba,
+            origin='lower',
+            extent=[0, site_width, 0, site_height],
+            interpolation='nearest',
+            zorder=0.5,
+        )
+        if np.any(masked_cells) and np.any(scene_mask):
+            ax_main.contour(
+                masked_cells.astype(np.float32),
+                levels=[0.5],
+                colors=[SCENE_MASK_BORDER_COLOR],
+                linewidths=SCENE_MASK_BORDER_WIDTH,
+                linestyles='solid',
+                origin='lower',
+                extent=[0, site_width, 0, site_height],
+                zorder=0.6,
+            )
     
     # Site boundary
     site_rect = Rectangle(
@@ -969,10 +1296,14 @@ def generate_final_layouts(
     model_path: str,
     output_dir: str,
     n_layouts: int = 10,
+    top_k: Optional[int] = None,
     max_buildings: Optional[int] = None,
     use_mock: bool = True,
     seed: int = 42,
     scene_path: Optional[str] = None,
+    policy_observation_mode: str = "multi-input",
+    max_observation_dim: Optional[int] = 200,
+    deterministic: bool = True,
 ) -> Dict[str, Any]:
     """
     Generate and save multiple layout diagrams from a trained model.
@@ -983,26 +1314,23 @@ def generate_final_layouts(
     Args:
         model_path: Path to the trained model (.zip file)
         output_dir: Directory to save the layout diagrams
-        n_layouts: Number of layouts to generate
+        n_layouts: Number of candidate layouts to evaluate
+        top_k: Number of top-ranked layouts to render/save (None = save all)
         max_buildings: Maximum buildings per layout (None = no limit)
         use_mock: Whether to use mock simulation
         seed: Random seed for reproducibility
         scene_path: Path to scene YAML file with obstacles (None = empty scene)
+        policy_observation_mode: Observation format expected by the policy
+        max_observation_dim: Spatial observation resolution used during training
+        deterministic: Whether to use deterministic policy actions during inference
     
     Returns:
         Dictionary with summary statistics and best layout info
     """
-    import sys
-    from pathlib import Path
-    
     # Ensure project root is in path
     project_root = Path(__file__).parent.parent
     if str(project_root) not in sys.path:
         sys.path.insert(0, str(project_root))
-    
-    from sb3_contrib import MaskablePPO
-    from sb3_contrib.common.wrappers import ActionMasker
-    from envs.building_layout_env import BuildingLayoutEnv
     
     # Create output directory
     os.makedirs(output_dir, exist_ok=True)
@@ -1012,14 +1340,38 @@ def generate_final_layouts(
     print(f"{'='*60}")
     print(f"Model: {model_path}")
     print(f"Output: {output_dir}")
-    print(f"Layouts: {n_layouts}")
+    print(f"Candidate layouts: {n_layouts}")
     if max_buildings:
         print(f"Max buildings: {max_buildings}")
+    print(f"Requested policy observation mode: {policy_observation_mode}")
     print(f"{'='*60}\n")
     
     # Load model
-    model = MaskablePPO.load(model_path)
-    best_update_debug_logs = 0
+    requested_policy_observation_mode = policy_observation_mode
+    requested_max_observation_dim = max_observation_dim
+    ensure_maskable_categorical_simplex_patch()
+    model = sb3_contrib.MaskablePPO.load(model_path, device="cpu")
+    (
+        resolved_policy_observation_mode,
+        resolved_max_observation_dim,
+    ) = resolve_model_observation_spec(
+        model=model,
+        requested_policy_observation_mode=policy_observation_mode,
+        requested_max_observation_dim=max_observation_dim,
+    )
+    print(
+        "Resolved policy observation mode: "
+        f"{resolved_policy_observation_mode} "
+        f"(max_observation_dim={resolved_max_observation_dim})"
+    )
+    resolved_top_k = _resolve_top_k_count(n_layouts=n_layouts, top_k=top_k)
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    print(
+        f"Selection policy: keeping top {resolved_top_k} of {n_layouts} candidates "
+        f"(deterministic={deterministic})"
+    )
     
     # region agent log
     _append_debug_log(
@@ -1031,10 +1383,16 @@ def generate_final_layouts(
             "model_path": str(model_path),
             "output_dir": str(output_dir),
             "n_layouts": int(n_layouts),
+            "top_k": int(resolved_top_k),
             "max_buildings": int(max_buildings) if max_buildings is not None else None,
             "use_mock": bool(use_mock),
             "scene_path": str(scene_path) if scene_path is not None else None,
             "model_class": type(model).__name__,
+            "requested_policy_observation_mode": requested_policy_observation_mode,
+            "resolved_policy_observation_mode": resolved_policy_observation_mode,
+            "requested_max_observation_dim": requested_max_observation_dim,
+            "resolved_max_observation_dim": resolved_max_observation_dim,
+            "deterministic": bool(deterministic),
         },
     )
     # endregion
@@ -1044,30 +1402,33 @@ def generate_final_layouts(
     
     # Run evaluation episodes
     all_results = []
-    best_quality = 0.0
-    best_idx = 0
-    best_layout = []
-    best_details = {}
-    best_sunlight_grid = None
     obstacles = None  # Will be loaded from first environment
     
     # Load scene for obstacle information
-    from utils.scene_loader import load_scene, Scene
     if scene_path is not None:
         scene = load_scene(scene_path)
     else:
         scene = Scene.empty()
+    scene_mask = scene.get_buildable_mask() if (scene.has_boundary() or scene.has_cutouts()) else None
+    scene_constraint_summary = compute_scene_constraint_summary(scene)
+    print(
+        "Boundary-aware area: "
+        f"raw buildable {scene_constraint_summary['buildable_area_pct']:.1f}% | "
+        f"footprint-safe centers {scene_constraint_summary['center_safe_area_pct']:.1f}%"
+    )
     
     for ep in range(n_layouts):
         # Create fresh environment for each episode
-        env = BuildingLayoutEnv(
+        env = building_layout_module.BuildingLayoutEnv(
             use_mock_simulation=use_mock,
             max_buildings=max_buildings,
+            max_observation_dim=resolved_max_observation_dim,
+            policy_observation_mode=resolved_policy_observation_mode,
             remain_threshold=0.001,
             render_mode='rgb_array',
             scene_path=scene_path,
         )
-        env = ActionMasker(env, mask_fn)
+        env = sb3_wrappers.ActionMasker(env, mask_fn)
         
         obs, info = env.reset(seed=seed + ep)
         done = False
@@ -1078,10 +1439,12 @@ def generate_final_layouts(
             obstacles = env.unwrapped.scene.obstacles
         
         while not done:
-            # Get action mask from environment
-            action_masks = env.unwrapped.action_mask_1d
-            if action_masks is None:
-                action_masks = env.unwrapped.get_action_mask()
+            # Use the guarded mask accessor so fallback masks remain available
+            # when the legal-action set collapses.
+            base_env = env
+            while hasattr(base_env, 'env'):
+                base_env = base_env.env
+            action_masks = base_env.get_action_mask()
             
             # Check if any valid actions remain
             if not np.any(action_masks):
@@ -1089,8 +1452,11 @@ def generate_final_layouts(
                 break
             
             # Predict with action mask for MaskablePPO
-            # Use deterministic policy for reproducible final layouts
-            action, _ = model.predict(obs, deterministic=True, action_masks=action_masks)
+            action, _ = model.predict(
+                obs,
+                deterministic=deterministic,
+                action_masks=action_masks,
+            )
             obs, reward, terminated, truncated, info = env.step(action)
             done = terminated or truncated
             step_count += 1
@@ -1120,7 +1486,6 @@ def generate_final_layouts(
         # Pass obstacles so their shadows are included in the sunlight heatmap
         sunlight_grid = None
         if not use_mock and len(buildings) > 0:
-            from envs.sunlight_wrapper import SunlightSimulator
             sim = SunlightSimulator(
                 obstacles=scene.obstacles,
                 site_width=scene.site_width,
@@ -1138,63 +1503,113 @@ def generate_final_layouts(
             'num_buildings': len(buildings),
             'quality': quality,
             'details': details,
+            'sunlight_grid': sunlight_grid,
         }
         all_results.append(result)
+
+        print(
+            f"  Candidate {ep + 1:3d}: {len(buildings)} buildings, "
+            f"Quality={quality:.4f} (S={details.get('sunlight_score', 0):.3f}, "
+            f"D={details.get('distribution_score', 0):.3f})"
+        )
         
-        # Track best
-        if quality > best_quality:
-            best_quality = quality
-            best_idx = ep
-            best_layout = buildings
-            best_details = details
-            best_sunlight_grid = sunlight_grid
-            if best_update_debug_logs < 2:
-                # region agent log
-                _append_debug_log(
-                    run_id="pre-fix",
-                    hypothesis_id="H2",
-                    location="utils/visualize.py:generate_final_layouts:best_layout_updated",
-                    message="best layout updated from environment buildings",
-                    data={
-                        "episode": int(ep + 1),
-                        "quality": float(quality),
-                        "best_layout_size": int(len(best_layout)),
-                        "sample_building": repr(best_layout[0]) if best_layout else None,
-                        "sample_arity": int(len(best_layout[0])) if best_layout else None,
-                    },
-                )
-                # endregion
-                best_update_debug_logs += 1
-        
-        # Save visualization with sunlight heatmap
-        save_path = os.path.join(output_dir, f'layout_{ep + 1:02d}.png')
+        env.close()
+
+    valid_results, rejected_results, annotated_results = annotate_result_validations(
+        scene_path=scene_path,
+        policy_observation_mode=resolved_policy_observation_mode,
+        max_observation_dim=resolved_max_observation_dim,
+        results=all_results,
+    )
+    if not valid_results:
+        raise RuntimeError(
+            "All generated layouts violated scene or geometry constraints; "
+            "no valid final layouts remain"
+        )
+
+    ranked_results = sorted(valid_results, key=_inference_result_sort_key)
+    top_results = ranked_results[:resolved_top_k]
+    best_result = top_results[0]
+    best_quality = float(best_result["quality"])
+    best_num_buildings = int(best_result["num_buildings"])
+    best_idx = int(best_result["episode"]) - 1
+    best_layout = list(best_result["buildings"])
+    best_details = dict(best_result["details"])
+    best_sunlight_grid = best_result["sunlight_grid"]
+
+    # region agent log
+    _append_debug_log(
+        run_id="pre-fix",
+        hypothesis_id="H2",
+        location="utils/visualize.py:generate_final_layouts:ranked_top_results",
+        message="ranked final inference candidates by quality",
+        data={
+            "best_episode": int(best_result["episode"]),
+            "best_quality": float(best_quality),
+            "best_num_buildings": int(best_num_buildings),
+            "top_k": int(resolved_top_k),
+            "ranking_metric": "quality_desc_then_num_buildings_desc",
+        },
+    )
+    # endregion
+
+    # Remove stale ranked-layout renders from previous runs so the output
+    # directory reflects exactly the current top-k selection.
+    for existing_name in os.listdir(output_dir):
+        if not (existing_name.startswith("layout_") and existing_name.endswith(".png")):
+            continue
+        existing_path = os.path.join(output_dir, existing_name)
+        if os.path.isfile(existing_path):
+            os.remove(existing_path)
+
+    top_results_native = []
+    for rank, result in enumerate(top_results, start=1):
+        save_path = os.path.join(output_dir, f'layout_{rank:02d}.png')
         visualize_layout_with_quality(
-            buildings=buildings,
-            quality_details=details,
-            sunlight_map=sunlight_grid,
+            buildings=result["buildings"],
+            quality_details=result["details"],
+            sunlight_map=result["sunlight_grid"],
             obstacles=obstacles,
+            scene_mask=scene_mask,
             save_path=save_path,
-            title=f'Layout {ep + 1}: {len(buildings)} buildings, Quality={quality:.4f}',
+            title=(
+                f'Top {rank} (candidate {result["episode"]}): '
+                f'{result["num_buildings"]} buildings, Quality={result["quality"]:.4f}'
+            ),
             show=False,
             site_width=scene.site_width,
             site_height=scene.site_height,
         )
-        
-        print(f"  Layout {ep + 1:2d}: {len(buildings)} buildings, "
-              f"Quality={quality:.4f} (S={details.get('sunlight_score', 0):.3f}, "
-              f"D={details.get('distribution_score', 0):.3f})")
-        
-        env.close()
+        top_results_native.append(
+            _serialize_inference_result(result, rank=rank, render_path=save_path)
+        )
     
-    # Save best layout with special name and sunlight heatmap
+    # Save the selected final inference layout with both the legacy and explicit filenames.
     best_save_path = os.path.join(output_dir, 'best_layout.png')
+    final_save_path = os.path.join(output_dir, 'final_inference_layout.png')
     visualize_layout_with_quality(
         buildings=best_layout,
         quality_details=best_details,
         sunlight_map=best_sunlight_grid,
         obstacles=scene.obstacles,
+        scene_mask=scene_mask,
         save_path=best_save_path,
         title=f'BEST Layout: {len(best_layout)} buildings, Quality={best_quality:.4f}',
+        show=False,
+        site_width=scene.site_width,
+        site_height=scene.site_height,
+    )
+    visualize_layout_with_quality(
+        buildings=best_layout,
+        quality_details=best_details,
+        sunlight_map=best_sunlight_grid,
+        obstacles=scene.obstacles,
+        scene_mask=scene_mask,
+        save_path=final_save_path,
+        title=(
+            f'FINAL INFERENCE Layout: {best_num_buildings} buildings, '
+            f'Quality={best_quality:.4f}'
+        ),
         show=False,
         site_width=scene.site_width,
         site_height=scene.site_height,
@@ -1235,30 +1650,70 @@ def generate_final_layouts(
         },
     )
     # endregion
-    best_layout_native = _serialize_layout_for_summary(best_layout)
+    best_layout_native = serialize_layout_for_summary(best_layout)
     best_details_native = convert_to_native(best_details)
-    all_results_native = convert_to_native(all_results)
+    all_results_native = [
+        convert_to_native(_serialize_inference_result(result))
+        for result in annotated_results
+    ]
+    valid_results_native = [
+        convert_to_native(_serialize_inference_result(result))
+        for result in valid_results
+    ]
+    rejected_results_native = [
+        convert_to_native(_serialize_inference_result(result))
+        for result in rejected_results
+    ]
     
     summary = {
         'n_layouts': n_layouts,
+        'candidate_layouts': n_layouts,
+        'scene_constraints': scene_constraint_summary,
+        'valid_candidate_layouts': len(valid_results),
+        'rejected_candidate_layouts': len(rejected_results),
+        'top_k': resolved_top_k,
+        'deterministic_policy': bool(deterministic),
+        'ranking_metric': 'quality_desc_then_num_buildings_desc',
+        'policy_observation_mode': resolved_policy_observation_mode,
+        'max_observation_dim': (
+            int(resolved_max_observation_dim)
+            if resolved_max_observation_dim is not None
+            else None
+        ),
         'best_quality': float(best_quality),
+        'best_num_buildings': int(best_num_buildings),
+        'best_layout_episode': int(best_idx + 1),
         'best_layout': best_layout_native,
         'best_details': best_details_native,
         'mean_quality': float(np.mean(qualities)),
         'std_quality': float(np.std(qualities)),
         'mean_buildings': float(np.mean(building_counts)),
+        'best_layout_path': best_save_path,
+        'final_layout_path': final_save_path,
+        'top_results': top_results_native,
         'all_results': all_results_native,
+        'valid_results': valid_results_native,
+        'rejected_results': rejected_results_native,
     }
     
     # Save summary JSON
     summary_path = os.path.join(output_dir, 'layouts_summary.json')
     with open(summary_path, 'w') as f:
         json.dump(summary, f, indent=2)
+    summary['summary_path'] = summary_path
     
     print(f"\n{'='*60}")
     print("SUMMARY")
     print(f"{'='*60}")
-    print(f"Best quality: {best_quality:.4f} (Layout {best_idx + 1})")
+    print(
+        f"Boundary-valid candidates: {len(valid_results)}/{n_layouts} | "
+        f"Rejected: {len(rejected_results)}"
+    )
+    print(
+        f"Best inference: candidate {best_idx + 1} with score {best_quality:.4f} "
+        f"({best_num_buildings} buildings)"
+    )
+    print(f"Top layouts saved: {resolved_top_k}")
     print(f"Mean quality: {np.mean(qualities):.4f} +/- {np.std(qualities):.4f}")
     print(f"Mean buildings: {np.mean(building_counts):.1f}")
     print(f"Best layout: {best_layout}")
@@ -1288,7 +1743,11 @@ def plot_training_curves(
     try:
         from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
     except ImportError:
-        print("This function requires tensorboard. Install with: pip install tensorboard")
+        print(
+            "This function requires tensorboard. Install with: "
+            "pip install -i https://pypi.tuna.tsinghua.edu.cn/simple "
+            "--trusted-host pypi.tuna.tsinghua.edu.cn tensorboard"
+        )
         return None
     
     # Find event files
@@ -1346,4 +1805,3 @@ def plot_training_curves(
         return None
     else:
         return fig
-

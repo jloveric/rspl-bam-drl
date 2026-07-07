@@ -8,11 +8,13 @@ import math
 import os
 import time
 from pathlib import Path
-from typing import List, Tuple, Dict, Any, Optional
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import gymnasium as gym
 from gymnasium import spaces
+from matplotlib.path import Path as MplPath
 import numpy as np
+from scipy.ndimage import binary_erosion
 import torch
 
 from envs.sunlight_wrapper import SunlightSimulator
@@ -36,7 +38,19 @@ DEFAULT_SITE_HEIGHT = 200  # Site height in meters
 
 PERF_DEBUG = os.getenv("BS_PERF_DEBUG", "0") == "1"
 FRONTIER_SCALAR_DIM = 4
-ObservationType = Dict[str, np.ndarray]
+POLICY_OBSERVATION_MODE_MULTI_INPUT = "multi-input"
+POLICY_OBSERVATION_MODE_SPATIAL = "spatial"
+POLICY_OBSERVATION_MODES = (
+    POLICY_OBSERVATION_MODE_MULTI_INPUT,
+    POLICY_OBSERVATION_MODE_SPATIAL,
+)
+ObservationType = Union[np.ndarray, Dict[str, np.ndarray]]
+_SCENE_MASK_STATIC_GEOMETRY_CACHE: Dict[Tuple[Any, ...], np.ndarray] = {}
+
+
+def clear_static_scene_geometry_cache() -> None:
+    """Release the shared exact scene-mask geometry cache."""
+    _SCENE_MASK_STATIC_GEOMETRY_CACHE.clear()
 
 
 def _make_frontier_scalar_space() -> spaces.Box:
@@ -45,6 +59,33 @@ def _make_frontier_scalar_space() -> spaces.Box:
     low[2] = -1.0
     high = np.ones(FRONTIER_SCALAR_DIM, dtype=np.float32)
     return spaces.Box(low=low, high=high, dtype=np.float32)
+
+
+def build_policy_observation_space(
+    observation_height: int,
+    observation_width: int,
+    policy_observation_mode: str,
+) -> spaces.Space:
+    """Return the observation space for the requested policy input mode."""
+    spatial_space = spaces.Box(
+        low=0.0,
+        high=1.0,
+        shape=(4, observation_height, observation_width),
+        dtype=np.float32,
+    )
+    if policy_observation_mode == POLICY_OBSERVATION_MODE_SPATIAL:
+        return spatial_space
+    if policy_observation_mode == POLICY_OBSERVATION_MODE_MULTI_INPUT:
+        return spaces.Dict(
+            {
+                "scalars": _make_frontier_scalar_space(),
+                "spatial": spatial_space,
+            }
+        )
+    raise ValueError(
+        f"Unsupported policy_observation_mode `{policy_observation_mode}`. "
+        f"Expected one of {POLICY_OBSERVATION_MODES}."
+    )
 
 
 # =============================================================================
@@ -102,9 +143,9 @@ def compute_observation_grid_shape(
 # =============================================================================
 def infer_env_spaces(
     scene_path: Optional[str] = None,
-    phase2: bool = False,
     max_buildings: Optional[int] = None,
     max_observation_dim: Optional[int] = 200,
+    policy_observation_mode: str = POLICY_OBSERVATION_MODE_MULTI_INPUT,
 ) -> Tuple[Any, Any]:
     """
     Infer observation and action spaces from scene metadata without creating
@@ -131,16 +172,11 @@ def infer_env_spaces(
     num_valid_y = compute_valid_y_max(site_height) - compute_valid_y_min() + 1
     total_actions = num_valid_x * num_valid_y
 
-    observation_space = spaces.Dict(
-        {
-            "scalars": _make_frontier_scalar_space(),
-            "spatial": spaces.Box(
-                low=0.0,
-                high=1.0,
-                shape=(4, observation_height, observation_width),
-                dtype=np.float32,
-            ),
-        }
+    del max_buildings
+    observation_space = build_policy_observation_space(
+        observation_height=observation_height,
+        observation_width=observation_width,
+        policy_observation_mode=policy_observation_mode,
     )
     action_space = spaces.Discrete(total_actions)
     return observation_space, action_space
@@ -184,10 +220,13 @@ class BuildingLayoutEnv(gym.Env):
     Site dimensions are loaded from the scene configuration file.
     
     Observation Space:
-        Dict(
-            spatial=Box(shape=(4, site_height, site_width), dtype=float32),
-            scalars=Box(shape=(4,), dtype=float32),
-        )
+        Spatial-only legacy mode:
+            Box(shape=(4, observation_height, observation_width), dtype=float32)
+        Frontier-aware modern mode:
+            Dict(
+                spatial=Box(shape=(4, observation_height, observation_width), dtype=float32),
+                scalars=Box(shape=(4,), dtype=float32),
+            )
         - spatial[0]: Occupancy grid (0=empty, 1=occupied)
         - spatial[1]: Building height grid (normalized 0-1)
         - spatial[2]: Sunlight map (normalized 0-1)
@@ -209,9 +248,9 @@ class BuildingLayoutEnv(gym.Env):
         max_buildings: Optional[int] = None,
         min_daylight: float = 120.0,
         valid_reward: float = 1.0,
-        phase1_efficiency_bonus_scale: float = 1.0,
-        phase1_progressive_bonus_scale: float = 1.0,
-        phase1_terminal_reward_scale: float = 1.0,
+        efficiency_bonus_scale: float = 1.0,
+        progressive_bonus_scale: float = 1.0,
+        terminal_reward_scale: float = 1.0,
         use_mock_simulation: bool = False,
         render_mode: Optional[str] = None,
         # Dynamic penalty hyperparameters
@@ -220,8 +259,6 @@ class BuildingLayoutEnv(gym.Env):
         penalty_gamma: float = 0.1,
         penalty_epsilon: float = 0.05,
         remain_threshold: float = 0.01,
-        # Phase 2 mode for layout optimization
-        phase2_mode: bool = False,
         # Force CPU for sunlight simulation (for multiprocessing workers)
         force_cpu: bool = False,
         # Scene configuration
@@ -232,6 +269,7 @@ class BuildingLayoutEnv(gym.Env):
         # Deferred simulation mode for batched execution
         deferred_simulation: bool = False,
         max_observation_dim: Optional[int] = 200,
+        policy_observation_mode: str = POLICY_OBSERVATION_MODE_MULTI_INPUT,
     ):
         """
         Initialize the building layout environment.
@@ -241,9 +279,9 @@ class BuildingLayoutEnv(gym.Env):
                           rely on automatic termination when A_remaining < threshold)
             min_daylight: Minimum required daylight at southern edge (minutes)
             valid_reward: Reward for valid placement
-            phase1_efficiency_bonus_scale: Scale factor for the Phase 1 efficiency bonus.
-            phase1_progressive_bonus_scale: Scale factor for the late-building Phase 1 bonus.
-            phase1_terminal_reward_scale: Scale factor for the base Phase 1 terminal count reward.
+            efficiency_bonus_scale: Scale factor for the efficiency bonus.
+            progressive_bonus_scale: Scale factor for the late-building bonus.
+            terminal_reward_scale: Scale factor for the base terminal count reward.
             use_mock_simulation: If True, use mock sunlight data (for testing)
             render_mode: Rendering mode ('human' or 'rgb_array')
             penalty_window_k: Window size K for invalid_rate calculation
@@ -252,7 +290,6 @@ class BuildingLayoutEnv(gym.Env):
             penalty_epsilon: Base penalty floor
             remain_threshold: Episode termination threshold (fraction of initial valid area).
                              Episode ends when remain < remain_threshold.
-            phase2_mode: If True, use Phase 2 reward function (quality-only, no count rewards)
             scene_path: Path to scene YAML file. If None, uses empty scene (no obstacles).
             cuda_stream: Optional CUDA stream for parallel execution. If None and
                         enable_parallel=True, a new stream will be created.
@@ -264,6 +301,10 @@ class BuildingLayoutEnv(gym.Env):
             max_observation_dim: Optional maximum size of the policy observation's
                                 longest spatial edge. Larger scenes are downsampled
                                 for the neural network while simulation stays exact.
+            policy_observation_mode: Policy-facing observation format. `"spatial"`
+                                restores the legacy CNN training input, while
+                                `"multi-input"` exposes the frontier scalars used by
+                                newer policy stacks.
         """
         super().__init__()
         
@@ -271,9 +312,9 @@ class BuildingLayoutEnv(gym.Env):
         self.max_buildings = max_buildings
         self.min_daylight = min_daylight
         self.valid_reward = valid_reward
-        self.phase1_efficiency_bonus_scale = phase1_efficiency_bonus_scale
-        self.phase1_progressive_bonus_scale = phase1_progressive_bonus_scale
-        self.phase1_terminal_reward_scale = phase1_terminal_reward_scale
+        self.efficiency_bonus_scale = efficiency_bonus_scale
+        self.progressive_bonus_scale = progressive_bonus_scale
+        self.terminal_reward_scale = terminal_reward_scale
         self.use_mock_simulation = use_mock_simulation
         self.render_mode = render_mode
         self.rotation_enabled = False
@@ -281,12 +322,17 @@ class BuildingLayoutEnv(gym.Env):
         self.rotation_max_deg = 0.0
         self.rotation_step_deg = 1.0
         self.rotation_default_deg = 0.0
-        self.phase2_mode = phase2_mode
         self.force_cpu = force_cpu
         self.scene_path = scene_path
         self.enable_parallel = enable_parallel
         self.deferred_simulation = deferred_simulation
         self.max_observation_dim = max_observation_dim
+        if policy_observation_mode not in POLICY_OBSERVATION_MODES:
+            raise ValueError(
+                f"Unsupported policy_observation_mode `{policy_observation_mode}`. "
+                f"Expected one of {POLICY_OBSERVATION_MODES}."
+            )
+        self.policy_observation_mode = policy_observation_mode
         
         # Deferred simulation state (for batched execution)
         self._deferred_step_pending = False
@@ -364,17 +410,12 @@ class BuildingLayoutEnv(gym.Env):
             cuda_stream=self.cuda_stream
         )
         
-        # Define observation space as spatial maps plus frontier-aware scalar context.
-        self.observation_space = spaces.Dict(
-            {
-                "scalars": _make_frontier_scalar_space(),
-                "spatial": spaces.Box(
-                    low=0.0,
-                    high=1.0,
-                    shape=(4, self.observation_height, self.observation_width),
-                    dtype=np.float32,
-                ),
-            }
+        # Define the policy-facing observation space. Legacy CNN runs consume the
+        # spatial tensor directly, while the multi-input stack consumes Dict inputs.
+        self.observation_space = build_policy_observation_space(
+            observation_height=self.observation_height,
+            observation_width=self.observation_width,
+            policy_observation_mode=self.policy_observation_mode,
         )
         
         # Define action space: Discrete valid positions only
@@ -527,6 +568,9 @@ class BuildingLayoutEnv(gym.Env):
         """
         Compute boundary-only geometric mask for rotation-enabled no-obstacle case.
         """
+        if self.scene.has_boundary() or self.scene.has_cutouts():
+            return self._compute_rotation_static_geometric_mask_with_scene_mask()
+
         if self._center_x_flat is None or self._center_y_flat is None:
             self._init_sunlight_feasibility_cache()
         half_w = BUILDING_WIDTH / 2.0
@@ -555,6 +599,9 @@ class BuildingLayoutEnv(gym.Env):
         - boundary validity for each rotation
         - obstacle collision (exact OBB-vs-AABB SAT test)
         """
+        if self.scene.has_boundary() or self.scene.has_cutouts():
+            return self._compute_rotation_static_geometric_mask_with_scene_mask()
+
         if self._center_x_flat is None or self._center_y_flat is None:
             self._init_sunlight_feasibility_cache()
         half_w = BUILDING_WIDTH / 2.0
@@ -605,6 +652,33 @@ class BuildingLayoutEnv(gym.Env):
 
             mask[rotation_idx, :] = valid
         return mask.reshape(-1)
+
+    def _compute_rotation_static_geometric_mask_with_scene_mask(self) -> np.ndarray:
+        """Compute rotation static mask exactly for scenes with polygon masks."""
+        if self._center_x_flat is None or self._center_y_flat is None:
+            self._init_sunlight_feasibility_cache()
+
+        cache_key = self._get_static_scene_geometry_cache_key()
+        cached_mask = _SCENE_MASK_STATIC_GEOMETRY_CACHE.get(cache_key)
+        if cached_mask is not None:
+            return cached_mask.copy()
+
+        mask = np.zeros((self.num_rotations, self.num_positions), dtype=bool)
+        center_x = self._center_x_flat.astype(int)
+        center_y = self._center_y_flat.astype(int)
+
+        for rotation_idx, rotation_deg in enumerate(self.rotation_angles):
+            for position_idx, (x, y) in enumerate(zip(center_x, center_y)):
+                is_valid, _ = self._check_placement_validity(
+                    int(x),
+                    int(y),
+                    float(rotation_deg),
+                )
+                mask[rotation_idx, position_idx] = is_valid
+
+        flattened_mask = mask.reshape(-1)
+        _SCENE_MASK_STATIC_GEOMETRY_CACHE[cache_key] = flattened_mask.copy()
+        return flattened_mask
 
     def __getstate__(self):
         """Make the environment picklable for SubprocVecEnv."""
@@ -1027,35 +1101,10 @@ class BuildingLayoutEnv(gym.Env):
     def _compute_step_reward(self, placement_valid: bool) -> float:
         """
         Compute reward for a single step.
-        
-        Phase 1 Components:
-        1. Base valid-placement reward (`valid_reward`)
-        2. Optional scaled efficiency bonus for preserving valid area
-        3. Optional scaled progressive bonus for later buildings
-        
-        Phase 2 Components:
-        - Step reward = 0 (no reward for placing buildings)
-        - No penalty for invalid placements
-        - Reward only comes at episode end via terminal reward
-        
+
         Returns:
             Step reward value
         """
-        # =====================================================================
-        # PHASE 2 MODE: Zero step reward (quality-only at terminal)
-        # =====================================================================
-        if self.phase2_mode:
-            # In Phase 2, we don't reward/penalize based on building count
-            # All reward comes from layout quality at episode end
-            if not placement_valid:
-                self.consecutive_failures += 1
-            else:
-                self.consecutive_failures = 0
-            return 0.0
-        
-        # =====================================================================
-        # PHASE 1 MODE: Reward building count + efficiency
-        # =====================================================================
         if not placement_valid:
             self.consecutive_failures += 1
             # Small penalty for invalid placement
@@ -1084,13 +1133,13 @@ class BuildingLayoutEnv(gym.Env):
             else:
                 efficiency_bonus = 0.0
             
-            reward += self.phase1_efficiency_bonus_scale * efficiency_bonus
+            reward += self.efficiency_bonus_scale * efficiency_bonus
         
         # Progressive multiplier: later buildings are harder and more valuable
         # Buildings 10+ get a scaling bonus
         if num_buildings >= 10:
             progressive_bonus = 0.1 * (num_buildings - 9)  # +0.1 at 10, +0.2 at 11, etc.
-            reward += self.phase1_progressive_bonus_scale * min(progressive_bonus, 1.0)
+            reward += self.progressive_bonus_scale * min(progressive_bonus, 1.0)
         
         # Update previous valid count for next step
         self._previous_valid_count = current_valid_count
@@ -1194,10 +1243,8 @@ class BuildingLayoutEnv(gym.Env):
     
     def compute_layout_quality(self) -> Tuple[float, Dict[str, float]]:
         """
-        Compute overall layout quality score for Phase 2 optimization.
-        
-        Combines sunlight and distribution scores with equal weights (50% each).
-        
+        Compute an overall layout quality score for evaluation and visualization.
+
         Returns:
             Tuple of (combined_score, details_dict)
             - combined_score: Overall quality in range [0, 1]
@@ -1221,41 +1268,19 @@ class BuildingLayoutEnv(gym.Env):
     def _compute_terminal_reward(self, termination_reason: str) -> float:
         """
         Compute terminal bonus/penalty at episode end.
-        
-        Phase 1: Rewards based on building count
-        Phase 2: Rewards based purely on layout quality (only if max_buildings reached)
-        
+
         Args:
             termination_reason: Why the episode ended
-        
+
         Returns:
             Terminal reward value
         """
         num_buildings = len(self.buildings)
-        
-        # =====================================================================
-        # PHASE 2 MODE: Quality-only terminal reward
-        # =====================================================================
-        if self.phase2_mode:
-            # Only reward if we reached max_buildings (completed layout)
-            if self.max_buildings is not None and num_buildings >= self.max_buildings:
-                # Compute layout quality and scale it
-                quality_score, _ = self.compute_layout_quality()
-                # Scale quality to meaningful reward range (0-10)
-                return quality_score * 10.0
-            else:
-                # Did not reach max_buildings - no reward
-                # (Don't penalize, just no reward for incomplete layouts)
-                return 0.0
-        
-        # =====================================================================
-        # PHASE 1 MODE: Simple terminal reward - ONLY focus on building count
-        # Curriculum-based bonuses are added by EpisodeMonitorEnv wrapper
-        # =====================================================================
-        
+
+        # Curriculum-based bonuses are added by EpisodeMonitorEnv.
         # Base terminal count reward stays configurable so the wrapper can own
-        # Phase 1 curriculum shaping without double-counting by default.
-        terminal_reward = num_buildings * self.phase1_terminal_reward_scale
+        # curriculum shaping without double-counting by default.
+        terminal_reward = num_buildings * self.terminal_reward_scale
         
         return terminal_reward
     
@@ -1413,6 +1438,91 @@ class BuildingLayoutEnv(gym.Env):
         min_y = float(np.min(corners[:, 1]))
         max_y = float(np.max(corners[:, 1]))
         return min_x, max_x, min_y, max_y
+
+    def _polygon_path(self, corners: np.ndarray) -> MplPath:
+        """Create a closed matplotlib path from polygon corners."""
+        closed_corners = np.vstack([corners, corners[0]]).astype(np.float32)
+        codes = (
+            [MplPath.MOVETO]
+            + [MplPath.LINETO] * (len(closed_corners) - 2)
+            + [MplPath.CLOSEPOLY]
+        )
+        return MplPath(closed_corners, codes)
+
+    def _footprint_within_scene_mask(self, corners: np.ndarray) -> bool:
+        """Return True if the footprint stays inside the scene buildable mask."""
+        if not (self.scene.has_boundary() or self.scene.has_cutouts()):
+            return True
+
+        scene_mask = self.scene.get_buildable_mask()
+        min_x, max_x, min_y, max_y = self._compute_aabb(corners)
+        x_min = max(0, int(math.floor(min_x)))
+        x_max = min(self.site_width - 1, int(math.ceil(max_x)))
+        y_min = max(0, int(math.floor(min_y)))
+        y_max = min(self.site_height - 1, int(math.ceil(max_y)))
+
+        xs = np.arange(x_min, x_max + 1)
+        ys = np.arange(y_min, y_max + 1)
+        xx, yy = np.meshgrid(xs, ys)
+        points = np.column_stack([xx.ravel(), yy.ravel()])
+
+        inside_footprint = self._polygon_path(corners).contains_points(points).reshape(
+            y_max - y_min + 1,
+            x_max - x_min + 1,
+        )
+        if not np.any(inside_footprint):
+            return False
+
+        return bool(
+            np.all(
+                scene_mask[y_min:y_max + 1, x_min:x_max + 1][inside_footprint]
+            )
+        )
+
+    def _get_static_scene_geometry_cache_key(self) -> Tuple[Any, ...]:
+        """Build a stable cache key for exact no-buildings scene-mask geometry."""
+        resolved_scene_path = (
+            str(Path(self.scene_path).resolve()) if self.scene_path is not None else None
+        )
+        boundary_signature = (
+            tuple((float(x), float(y)) for x, y in self.scene.boundary)
+            if self.scene.boundary is not None
+            else None
+        )
+        cutout_signature = tuple(
+            tuple((float(x), float(y)) for x, y in cutout)
+            for cutout in self.scene.cutouts
+        )
+        obstacle_signature = tuple(
+            (
+                str(obstacle.name),
+                int(obstacle.x),
+                int(obstacle.y),
+                float(obstacle.width),
+                float(obstacle.depth),
+                float(obstacle.height),
+            )
+            for obstacle in self.scene.obstacles
+        )
+        return (
+            resolved_scene_path,
+            boundary_signature,
+            cutout_signature,
+            obstacle_signature,
+            int(self.site_width),
+            int(self.site_height),
+            int(self.valid_x_min),
+            int(self.valid_y_min),
+            int(self.num_valid_x),
+            int(self.num_valid_y),
+            tuple(float(angle) for angle in self.rotation_angles),
+        )
+
+    def _get_static_scene_center_mask(self) -> np.ndarray:
+        """Return the static footprint-safe center mask for the current scene."""
+        buildable_mask = self.scene.get_buildable_mask()
+        kernel = np.ones((BUILDING_DEPTH + 1, BUILDING_WIDTH), dtype=bool)
+        return binary_erosion(buildable_mask, structure=kernel)
     
     def _interval_gap(
         self,
@@ -2069,6 +2179,10 @@ class BuildingLayoutEnv(gym.Env):
         ):
             return False, 'out_of_bounds'
         
+        # 1b. Scene mask check (outer boundary and inner cutouts)
+        if not self._footprint_within_scene_mask(corners):
+            return False, 'scene_mask_violation'
+
         # 2. Check against scene obstacles (SAT)
         for obstacle in self.scene.obstacles:
             obstacle_corners = self._get_obstacle_corners(obstacle)
@@ -2275,6 +2389,11 @@ class BuildingLayoutEnv(gym.Env):
         
         # Start with all positions in valid range as valid
         mask[self.valid_y_min:self.valid_y_max+1, self.valid_x_min:self.valid_x_max+1] = 1.0
+
+        # Apply static scene mask from polygon boundary and/or cutout polygons.
+        if self.scene.has_boundary() or self.scene.has_cutouts():
+            scene_center_mask = self._get_static_scene_center_mask().astype(np.float32)
+            mask *= scene_center_mask
         
         # Exclude positions blocked by scene obstacles
         for obstacle in self.scene.obstacles:
@@ -2500,6 +2619,8 @@ class BuildingLayoutEnv(gym.Env):
                 axis=0,
             ).astype(np.float32, copy=False)
 
+        if self.policy_observation_mode == POLICY_OBSERVATION_MODE_SPATIAL:
+            return spatial_observation
         return {
             "spatial": spatial_observation,
             "scalars": self._get_observation_scalars(),
@@ -3544,4 +3665,3 @@ gym.register(
     entry_point='envs.building_layout_env:BuildingLayoutEnv',
     max_episode_steps=100,
 )
-

@@ -8,14 +8,14 @@ This is useful for testing generalization capabilities of the learned policy.
 Example Usage:
     # Evaluate model on scene1_large (400x400)
     python scripts/evaluate_cross_scene.py \
-        --model results/phase1_20260108_150940/models/best_model.zip \
+        --model results/scene1_train_20260108_150940/models/best_model.zip \
         --scene scenes/scene1_large/scene.yaml \
         --episodes 20 \
         --output-dir results/cross_scene_eval
 
     # With custom settings
     python scripts/evaluate_cross_scene.py \
-        --model results/phase1_20260108_150940/models/best_model.zip \
+        --model results/scene1_train_20260108_150940/models/best_model.zip \
         --scene scenes/scene1_large/scene.yaml \
         --episodes 50 \
         --max-buildings 15 \
@@ -23,15 +23,18 @@ Example Usage:
         --output-dir results/eval_large_scene
 """
 import argparse
-import os
-import sys
 import json
+import os
+import random
+import sys
 import time
+import traceback
 from datetime import datetime
 from pathlib import Path
-from typing import List, Tuple, Dict, Any, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
+import torch
 
 # Add project root to path
 project_root = Path(__file__).parent.parent
@@ -40,20 +43,29 @@ os.chdir(project_root)
 
 from sb3_contrib import MaskablePPO
 from sb3_contrib.common.wrappers import ActionMasker
-from stable_baselines3.common.monitor import Monitor
 
-from envs.building_layout_env import BuildingLayoutEnv
-from envs.sunlight_wrapper import SunlightSimulator
+from envs.building_layout_env import BuildingLayoutEnv, clear_static_scene_geometry_cache
+from scripts.run_local_inference import (
+    compute_scene_constraint_summary,
+    rank_results,
+    resolve_model_observation_spec,
+    serialize_layout_for_summary,
+    validate_layout_boundary_clearance,
+    validate_layout_geometry,
+)
+from utils.sb3_compat import ensure_maskable_categorical_simplex_patch
 from utils.visualize import visualize_layout_with_quality
 from utils.scene_loader import load_scene, Scene
 
+ensure_maskable_categorical_simplex_patch()
 
-def mask_fn(env):
+
+def mask_fn(env: BuildingLayoutEnv) -> np.ndarray:
     """Action mask function for ActionMasker wrapper."""
     return env.get_action_mask()
 
 
-def parse_args():
+def parse_args() -> argparse.Namespace:
     """Parse command line arguments."""
     parser = argparse.ArgumentParser(
         description='Evaluate a trained model on a different scene (cross-scene evaluation)',
@@ -62,12 +74,12 @@ def parse_args():
 Examples:
   # Basic evaluation on scene1_large (400x400)
   python scripts/evaluate_cross_scene.py \\
-      --model results/phase1_20260108_150940/models/best_model.zip \\
+      --model results/scene1_train_20260108_150940/models/best_model.zip \\
       --scene scenes/scene1_large/scene.yaml
 
   # Full evaluation with all options
   python scripts/evaluate_cross_scene.py \\
-      --model results/phase1_20260108_150940/models/best_model.zip \\
+      --model results/scene1_train_20260108_150940/models/best_model.zip \\
       --scene scenes/scene1_large/scene.yaml \\
       --episodes 50 \\
       --max-buildings 15 \\
@@ -121,17 +133,16 @@ Examples:
         help='Random seed for reproducibility (default: 42)'
     )
     
-    parser.add_argument(
+    policy_group = parser.add_mutually_exclusive_group()
+    policy_group.add_argument(
         '--deterministic',
         action='store_true',
-        default=True,
-        help='Use deterministic policy (default: True)'
+        help='Use deterministic policy actions'
     )
-    
-    parser.add_argument(
+    policy_group.add_argument(
         '--stochastic',
         action='store_true',
-        help='Use stochastic policy instead of deterministic'
+        help='Use stochastic policy actions'
     )
     
     parser.add_argument(
@@ -158,7 +169,10 @@ Examples:
         help='Enable verbose output'
     )
     
-    return parser.parse_args()
+    args = parser.parse_args()
+    if not args.deterministic and not args.stochastic:
+        args.deterministic = True
+    return args
 
 
 def run_single_episode(
@@ -166,7 +180,7 @@ def run_single_episode(
     model: MaskablePPO,
     deterministic: bool = True,
     verbose: bool = False,
-    obs_info: tuple = None,
+    obs_info: Optional[Tuple[Any, Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """
     Run a single evaluation episode with action masking.
@@ -194,6 +208,7 @@ def run_single_episode(
     valid_placements = 0
     invalid_placements = 0
     placements_history = []
+    termination_reason = info.get('termination_reason', 'unknown')
     
     while not done:
         # Get action mask from base environment
@@ -206,6 +221,7 @@ def run_single_episode(
         if not np.any(action_masks):
             if verbose:
                 print(f"    No valid actions at step {steps}")
+            termination_reason = 'no_valid_actions'
             break
         
         # Get action from model with action masking
@@ -240,6 +256,7 @@ def run_single_episode(
         
         if verbose:
             print(f"    Step {steps}: action={action}, reward={reward:.3f}, valid={info.get('placement_valid', False)}")
+        termination_reason = info.get('termination_reason', termination_reason)
     
     # Get final state from base environment
     base_env = env
@@ -268,8 +285,194 @@ def run_single_episode(
         'quality_details': quality_details,
         'sunlight_grid': sunlight_grid,
         'placements_history': placements_history,
-        'termination_reason': info.get('termination_reason', 'unknown'),
+        'termination_reason': termination_reason,
     }
+
+
+def compute_episode_statistics(results: List[Dict[str, Any]]) -> Dict[str, Dict[str, Optional[float]]]:
+    """Compute aggregate metrics for a set of evaluation episodes."""
+    if not results:
+        return {
+            'reward': {'mean': None, 'std': None, 'min': None, 'max': None},
+            'buildings': {'mean': None, 'std': None, 'min': None, 'max': None},
+            'quality': {'mean': None, 'std': None, 'min': None, 'max': None},
+            'sunlight_score': {'mean': None, 'std': None},
+            'distribution_score': {'mean': None, 'std': None},
+            'valid_placement_rate': {'mean': None, 'std': None},
+        }
+
+    rewards = [float(result['total_reward']) for result in results]
+    buildings = [int(result['num_buildings']) for result in results]
+    qualities = [float(result['quality']) for result in results]
+    sunlight_scores = [
+        float(result['quality_details'].get('sunlight_score', 0.0))
+        for result in results
+    ]
+    dist_scores = [
+        float(result['quality_details'].get('distribution_score', 0.0))
+        for result in results
+    ]
+    valid_pcts = [
+        float(result['valid_placements']) / max(int(result['steps']), 1) * 100.0
+        for result in results
+    ]
+
+    return {
+        'reward': {
+            'mean': float(np.mean(rewards)),
+            'std': float(np.std(rewards)),
+            'min': float(np.min(rewards)),
+            'max': float(np.max(rewards)),
+        },
+        'buildings': {
+            'mean': float(np.mean(buildings)),
+            'std': float(np.std(buildings)),
+            'min': int(np.min(buildings)),
+            'max': int(np.max(buildings)),
+        },
+        'quality': {
+            'mean': float(np.mean(qualities)),
+            'std': float(np.std(qualities)),
+            'min': float(np.min(qualities)),
+            'max': float(np.max(qualities)),
+        },
+        'sunlight_score': {
+            'mean': float(np.mean(sunlight_scores)),
+            'std': float(np.std(sunlight_scores)),
+        },
+        'distribution_score': {
+            'mean': float(np.mean(dist_scores)),
+            'std': float(np.std(dist_scores)),
+        },
+        'valid_placement_rate': {
+            'mean': float(np.mean(valid_pcts)),
+            'std': float(np.std(valid_pcts)),
+        },
+    }
+
+
+def serialize_evaluation_result(result: Dict[str, Any]) -> Dict[str, Any]:
+    """Serialize one evaluation episode into a JSON-safe payload."""
+    serialized = {
+        'episode': int(result['episode']),
+        'num_buildings': int(result['num_buildings']),
+        'quality': float(result['quality']),
+        'quality_details': {
+            key: float(value) if isinstance(value, (float, np.floating)) else value
+            for key, value in result['quality_details'].items()
+        },
+        'total_reward': float(result['total_reward']),
+        'steps': int(result['steps']),
+        'valid_placements': int(result['valid_placements']),
+        'invalid_placements': int(result['invalid_placements']),
+        'termination_reason': result.get('termination_reason'),
+        'buildings': serialize_layout_for_summary(result['buildings']),
+        'boundary_clearance_valid': bool(result.get('boundary_clearance_valid', True)),
+        'boundary_clearance_reason': result.get('boundary_clearance_reason'),
+        'geometry_valid': bool(result.get('geometry_valid', True)),
+        'geometry_validation_reason': result.get('geometry_validation_reason'),
+    }
+    if result.get('boundary_failing_building_index') is not None:
+        serialized['boundary_failing_building_index'] = int(
+            result['boundary_failing_building_index']
+        )
+    if result.get('boundary_failing_building') is not None:
+        serialized['boundary_failing_building'] = list(result['boundary_failing_building'])
+    if result.get('geometry_failing_building_index') is not None:
+        serialized['geometry_failing_building_index'] = int(
+            result['geometry_failing_building_index']
+        )
+    if result.get('geometry_failing_building') is not None:
+        serialized['geometry_failing_building'] = list(result['geometry_failing_building'])
+    return serialized
+
+
+def build_best_episode_payload(result: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Build the persisted best-episode payload, handling empty valid sets."""
+    if result is None:
+        return {
+            'episode': None,
+            'num_buildings': None,
+            'quality': None,
+            'quality_details': None,
+            'buildings': None,
+            'total_reward': None,
+        }
+    return {
+        'episode': int(result['episode']),
+        'num_buildings': int(result['num_buildings']),
+        'quality': float(result['quality']),
+        'quality_details': {
+            key: float(value) if isinstance(value, (float, np.floating)) else value
+            for key, value in result['quality_details'].items()
+        },
+        'buildings': serialize_layout_for_summary(result['buildings']),
+        'total_reward': float(result['total_reward']),
+    }
+
+
+def annotate_evaluation_results(
+    scene_path: str,
+    policy_observation_mode: str,
+    max_observation_dim: Optional[int],
+    results: List[Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Validate evaluation layouts against scene boundaries and geometry rules."""
+    validation_env = BuildingLayoutEnv(
+        use_mock_simulation=True,
+        max_buildings=None,
+        max_observation_dim=max_observation_dim,
+        policy_observation_mode=policy_observation_mode,
+        scene_path=scene_path,
+    )
+    try:
+        valid_results: List[Dict[str, Any]] = []
+        rejected_results: List[Dict[str, Any]] = []
+        annotated_results: List[Dict[str, Any]] = []
+        for result in results:
+            annotated_result = dict(result)
+            boundary_validation = validate_layout_boundary_clearance(
+                validation_env,
+                annotated_result['buildings'],
+            )
+            geometry_validation = validate_layout_geometry(
+                validation_env,
+                annotated_result['buildings'],
+            )
+            annotated_result['boundary_clearance_valid'] = bool(boundary_validation['valid'])
+            annotated_result['boundary_clearance_reason'] = boundary_validation['reason']
+            annotated_result['boundary_failing_building_index'] = boundary_validation[
+                'failing_building_index'
+            ]
+            annotated_result['boundary_failing_building'] = boundary_validation[
+                'failing_building'
+            ]
+            annotated_result['geometry_valid'] = bool(geometry_validation['valid'])
+            annotated_result['geometry_validation_reason'] = geometry_validation['reason']
+            annotated_result['geometry_failing_building_index'] = geometry_validation[
+                'failing_building_index'
+            ]
+            annotated_result['geometry_failing_building'] = geometry_validation[
+                'failing_building'
+            ]
+            annotated_results.append(annotated_result)
+            if (
+                annotated_result['boundary_clearance_valid']
+                and annotated_result['geometry_valid']
+            ):
+                valid_results.append(annotated_result)
+            else:
+                rejected_results.append(annotated_result)
+        return valid_results, rejected_results, annotated_results
+    finally:
+        validation_env.close()
+
+
+def format_optional_number(value: Optional[float], spec: str) -> str:
+    """Format one optional number for console reporting."""
+    if value is None:
+        return 'N/A'
+    return format(value, spec)
 
 
 def evaluate_cross_scene(
@@ -302,28 +505,25 @@ def evaluate_cross_scene(
     Returns:
         Dictionary with evaluation results and statistics
     """
-    # Validate inputs
     if not os.path.exists(model_path):
         raise FileNotFoundError(f"Model file not found: {model_path}")
-    
     if not os.path.exists(scene_path):
         raise FileNotFoundError(f"Scene file not found: {scene_path}")
-    
-    # Load scene info
+
     scene = load_scene(scene_path)
-    
-    # Create output directory
+    scene_mask = scene.get_buildable_mask() if (scene.has_boundary() or scene.has_cutouts()) else None
+    scene_constraint_summary = compute_scene_constraint_summary(scene)
+
     if output_dir is None:
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         model_name = Path(model_path).stem
         scene_name = scene.name
         output_dir = f"results/cross_scene_{model_name}_on_{scene_name}_{timestamp}"
-    
+
     os.makedirs(output_dir, exist_ok=True)
     layouts_dir = os.path.join(output_dir, "layouts")
     os.makedirs(layouts_dir, exist_ok=True)
-    
-    # Print configuration
+
     print("=" * 70)
     print("CROSS-SCENE EVALUATION")
     print("=" * 70)
@@ -333,7 +533,15 @@ def evaluate_cross_scene(
     print(f"  Description: {scene.description}")
     print(f"  Obstacles: {len(scene.obstacles)}")
     for obs in scene.obstacles:
-        print(f"    - {obs.name}: ({obs.x}, {obs.y}), {obs.width}x{obs.depth}x{obs.height}m")
+        print(
+            f"    - {obs.name}: ({obs.x}, {obs.y}), "
+            f"{obs.width}x{obs.depth}x{obs.height}m"
+        )
+    print(
+        f"  Boundary-aware area: raw buildable "
+        f"{scene_constraint_summary['buildable_area_pct']:.1f}% | "
+        f"footprint-safe centers {scene_constraint_summary['center_safe_area_pct']:.1f}%"
+    )
     print("-" * 70)
     print(f"Episodes: {episodes}")
     print(f"Max buildings: {max_buildings or 'no limit'}")
@@ -342,86 +550,105 @@ def evaluate_cross_scene(
     print(f"Seed: {seed}")
     print(f"Output: {output_dir}")
     print("=" * 70 + "\n")
-    
-    # Load model
+
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
     print("Loading model...")
-    model = MaskablePPO.load(model_path)
-    print(f"Model loaded successfully.\n")
-    
-    # Run evaluation episodes
+    model_device = "cuda" if torch.cuda.is_available() else "cpu"
+    model = MaskablePPO.load(model_path, device=model_device)
+    resolved_policy_observation_mode, resolved_max_observation_dim = resolve_model_observation_spec(
+        model=model,
+        requested_policy_observation_mode="spatial",
+        requested_max_observation_dim=None,
+    )
+    print(
+        "Resolved policy observation mode: "
+        f"{resolved_policy_observation_mode} "
+        f"(max_observation_dim={resolved_max_observation_dim})"
+    )
+    print(f"Model device: {model_device}")
+    print("Model loaded successfully.\n")
+
     print(f"Running {episodes} evaluation episodes...\n")
-    
-    all_results = []
-    best_quality = -float('inf')
-    best_result = None
-    best_idx = 0
-    
+    all_results: List[Dict[str, Any]] = []
     start_time = time.time()
-    
-    for ep in range(episodes):
-        # Create fresh environment for each episode
-        base_env = BuildingLayoutEnv(
-            max_buildings=max_buildings,
-            use_mock_simulation=use_mock,
-            render_mode='rgb_array',
-            scene_path=scene_path,
-        )
-        env = ActionMasker(base_env, mask_fn)
-        
-        # Set seed for reproducibility
-        # BUG FIX: Removed redundant np.random.seed() - env.reset(seed=...) handles seeding
-        # The environment's internal np_random generator is properly seeded by reset()
-        obs_info = env.reset(seed=seed + ep)
-        
-        # Run episode (pass obs_info to avoid double reset which loses seed)
-        result = run_single_episode(
-            env=env,
-            model=model,
-            deterministic=deterministic,
-            verbose=verbose,
-            obs_info=obs_info,
-        )
-        
-        result['episode'] = ep + 1
-        all_results.append(result)
-        
-        # Track best
-        if result['quality'] > best_quality:
-            best_quality = result['quality']
-            best_result = result
-            best_idx = ep
-        
-        # Print episode summary
-        quality_str = f"Quality={result['quality']:.4f}"
-        details = result['quality_details']
-        sunlight_str = f"Sun={details.get('sunlight_score', 0):.3f}"
-        dist_str = f"Dist={details.get('distribution_score', 0):.3f}"
-        
-        print(f"Episode {ep + 1:3d}/{episodes}: "
-              f"Buildings={result['num_buildings']:2d}, "
-              f"{quality_str}, {sunlight_str}, {dist_str}, "
-              f"Reward={result['total_reward']:.2f}, "
-              f"Steps={result['steps']:3d}")
-        
-        # Save layout visualization if requested or if best so far
-        if save_all_layouts or result['quality'] == best_quality:
-            save_path = os.path.join(layouts_dir, f'layout_{ep + 1:02d}.png')
+    base_env = BuildingLayoutEnv(
+        max_buildings=max_buildings,
+        use_mock_simulation=use_mock,
+        render_mode='rgb_array',
+        scene_path=scene_path,
+        policy_observation_mode=resolved_policy_observation_mode,
+        max_observation_dim=resolved_max_observation_dim,
+    )
+    env = ActionMasker(base_env, mask_fn)
+    try:
+        for ep in range(episodes):
+            obs_info = env.reset(seed=seed + ep)
+            result = run_single_episode(
+                env=env,
+                model=model,
+                deterministic=deterministic,
+                verbose=verbose,
+                obs_info=obs_info,
+            )
+            result['episode'] = ep + 1
+            all_results.append(result)
+
+            details = result['quality_details']
+            print(
+                f"Episode {ep + 1:3d}/{episodes}: "
+                f"Buildings={result['num_buildings']:2d}, "
+                f"Quality={result['quality']:.4f}, "
+                f"Sun={details.get('sunlight_score', 0):.3f}, "
+                f"Dist={details.get('distribution_score', 0):.3f}, "
+                f"Reward={result['total_reward']:.2f}, "
+                f"Steps={result['steps']:3d}"
+            )
+    finally:
+        env.close()
+        if model_device == "cuda" and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        clear_static_scene_geometry_cache()
+
+    elapsed_time = time.time() - start_time
+    valid_results, rejected_results, annotated_results = annotate_evaluation_results(
+        scene_path=scene_path,
+        policy_observation_mode=resolved_policy_observation_mode,
+        max_observation_dim=resolved_max_observation_dim,
+        results=all_results,
+    )
+    ranked_valid_results = rank_results(valid_results)
+    best_result = ranked_valid_results[0] if ranked_valid_results else None
+
+    if save_all_layouts:
+        for result in annotated_results:
+            save_path = os.path.join(layouts_dir, f"layout_{result['episode']:02d}.png")
+            status_label = (
+                "VALID"
+                if result['boundary_clearance_valid'] and result['geometry_valid']
+                else f"REJECTED: {result.get('geometry_validation_reason') or result.get('boundary_clearance_reason')}"
+            )
             visualize_layout_with_quality(
                 buildings=result['buildings'],
                 quality_details=result['quality_details'],
                 sunlight_map=result['sunlight_grid'],
                 obstacles=scene.obstacles,
+                scene_mask=scene_mask,
                 save_path=save_path,
-                title=f'Episode {ep + 1}: {result["num_buildings"]} buildings, Quality={result["quality"]:.4f}',
+                title=(
+                    f"Episode {result['episode']}: {result['num_buildings']} buildings, "
+                    f"Quality={result['quality']:.4f}, {status_label}"
+                ),
                 show=False,
+                site_width=scene.site_width,
+                site_height=scene.site_height,
             )
-        
-        # Cleanup
-        base_env.close()
-    
-    elapsed_time = time.time() - start_time
-    
-    # Save best layout
+
+    best_save_path: Optional[str] = None
     if best_result is not None:
         best_save_path = os.path.join(layouts_dir, 'best_layout.png')
         visualize_layout_with_quality(
@@ -429,20 +656,20 @@ def evaluate_cross_scene(
             quality_details=best_result['quality_details'],
             sunlight_map=best_result['sunlight_grid'],
             obstacles=scene.obstacles,
+            scene_mask=scene_mask,
             save_path=best_save_path,
-            title=f'BEST Layout (Episode {best_idx + 1}): {best_result["num_buildings"]} buildings, Quality={best_result["quality"]:.4f}',
+            title=(
+                f"BEST Layout (Episode {best_result['episode']}): "
+                f"{best_result['num_buildings']} buildings, "
+                f"Quality={best_result['quality']:.4f}"
+            ),
             show=False,
+            site_width=scene.site_width,
+            site_height=scene.site_height,
         )
-    
-    # Compute aggregate statistics
-    rewards = [r['total_reward'] for r in all_results]
-    buildings = [r['num_buildings'] for r in all_results]
-    qualities = [r['quality'] for r in all_results]
-    sunlight_scores = [r['quality_details'].get('sunlight_score', 0) for r in all_results]
-    dist_scores = [r['quality_details'].get('distribution_score', 0) for r in all_results]
-    valid_pcts = [r['valid_placements'] / max(r['steps'], 1) * 100 for r in all_results]
-    
-    # Summary statistics
+
+    valid_stats = compute_episode_statistics(valid_results)
+    all_stats = compute_episode_statistics(all_results)
     summary = {
         'config': {
             'model_path': model_path,
@@ -453,96 +680,84 @@ def evaluate_cross_scene(
             'deterministic': deterministic,
             'use_mock': use_mock,
             'seed': seed,
+            'policy_observation_mode': resolved_policy_observation_mode,
+            'max_observation_dim': resolved_max_observation_dim,
         },
-        'statistics': {
-            'reward': {
-                'mean': float(np.mean(rewards)),
-                'std': float(np.std(rewards)),
-                'min': float(np.min(rewards)),
-                'max': float(np.max(rewards)),
-            },
-            'buildings': {
-                'mean': float(np.mean(buildings)),
-                'std': float(np.std(buildings)),
-                'min': int(np.min(buildings)),
-                'max': int(np.max(buildings)),
-            },
-            'quality': {
-                'mean': float(np.mean(qualities)),
-                'std': float(np.std(qualities)),
-                'min': float(np.min(qualities)),
-                'max': float(np.max(qualities)),
-            },
-            'sunlight_score': {
-                'mean': float(np.mean(sunlight_scores)),
-                'std': float(np.std(sunlight_scores)),
-            },
-            'distribution_score': {
-                'mean': float(np.mean(dist_scores)),
-                'std': float(np.std(dist_scores)),
-            },
-            'valid_placement_rate': {
-                'mean': float(np.mean(valid_pcts)),
-                'std': float(np.std(valid_pcts)),
-            },
+        'scene_constraints': scene_constraint_summary,
+        'validation': {
+            'valid_episode_count': len(valid_results),
+            'rejected_episode_count': len(rejected_results),
         },
-        'best_episode': {
-            'episode': best_idx + 1,
-            'num_buildings': best_result['num_buildings'],
-            'quality': best_result['quality'],
-            'quality_details': {k: float(v) if isinstance(v, (float, np.floating)) else v 
-                               for k, v in best_result['quality_details'].items()},
-            'buildings': [(int(x), int(y)) for x, y in best_result['buildings']],
-            'total_reward': best_result['total_reward'],
-        },
-        'all_episodes': [
-            {
-                'episode': r['episode'],
-                'num_buildings': r['num_buildings'],
-                'quality': r['quality'],
-                'total_reward': r['total_reward'],
-                'buildings': [(int(x), int(y)) for x, y in r['buildings']],
-            }
-            for r in all_results
+        'statistics_scope': 'valid_episodes_only_after_boundary_and_geometry_validation',
+        'statistics': valid_stats,
+        'all_episode_statistics_scope': 'all_evaluated_episodes_before_post_validation_filtering',
+        'all_episode_statistics': all_stats,
+        'best_episode': build_best_episode_payload(best_result),
+        'best_layout_path': best_save_path,
+        'all_episodes': [serialize_evaluation_result(result) for result in annotated_results],
+        'valid_episodes': [serialize_evaluation_result(result) for result in valid_results],
+        'rejected_episodes': [
+            serialize_evaluation_result(result) for result in rejected_results
         ],
         'elapsed_time_seconds': elapsed_time,
         'timestamp': datetime.now().isoformat(),
     }
-    
-    # Save summary JSON
+
     summary_path = os.path.join(output_dir, 'evaluation_summary.json')
     with open(summary_path, 'w') as f:
         json.dump(summary, f, indent=2)
-    
-    # Print summary
+
     print("\n" + "=" * 70)
     print("EVALUATION SUMMARY")
     print("=" * 70)
     print(f"Episodes evaluated: {episodes}")
-    print(f"Elapsed time: {elapsed_time:.1f} seconds ({elapsed_time/episodes:.2f}s per episode)")
+    print(
+        f"Elapsed time: {elapsed_time:.1f} seconds "
+        f"({elapsed_time / max(episodes, 1):.2f}s per episode)"
+    )
+    print(
+        f"Boundary-valid episodes: {len(valid_results)}/{episodes} | "
+        f"Rejected: {len(rejected_results)}"
+    )
     print("-" * 70)
-    print(f"Buildings placed:")
-    print(f"  Mean: {np.mean(buildings):.1f} +/- {np.std(buildings):.1f}")
-    print(f"  Range: [{np.min(buildings)}, {np.max(buildings)}]")
-    print(f"Quality scores:")
-    print(f"  Mean: {np.mean(qualities):.4f} +/- {np.std(qualities):.4f}")
-    print(f"  Range: [{np.min(qualities):.4f}, {np.max(qualities):.4f}]")
-    print(f"Sunlight score: {np.mean(sunlight_scores):.4f} +/- {np.std(sunlight_scores):.4f}")
-    print(f"Distribution score: {np.mean(dist_scores):.4f} +/- {np.std(dist_scores):.4f}")
-    print(f"Valid placement rate: {np.mean(valid_pcts):.1f}% +/- {np.std(valid_pcts):.1f}%")
+    if valid_stats['buildings']['mean'] is not None:
+        print("Valid episodes only:")
+        print(
+            f"  Buildings mean: {format_optional_number(valid_stats['buildings']['mean'], '.1f')} +/- "
+            f"{format_optional_number(valid_stats['buildings']['std'], '.1f')}"
+        )
+        print(
+            f"  Quality mean: {format_optional_number(valid_stats['quality']['mean'], '.4f')} +/- "
+            f"{format_optional_number(valid_stats['quality']['std'], '.4f')}"
+        )
+        print(
+            f"  Sunlight score: {format_optional_number(valid_stats['sunlight_score']['mean'], '.4f')} +/- "
+            f"{format_optional_number(valid_stats['sunlight_score']['std'], '.4f')}"
+        )
+        print(
+            f"  Distribution score: "
+            f"{format_optional_number(valid_stats['distribution_score']['mean'], '.4f')} +/- "
+            f"{format_optional_number(valid_stats['distribution_score']['std'], '.4f')}"
+        )
+    else:
+        print("No boundary-valid episodes remained after validation.")
     print("-" * 70)
-    print(f"Best episode: #{best_idx + 1}")
-    print(f"  Buildings: {best_result['num_buildings']}")
-    print(f"  Quality: {best_result['quality']:.4f}")
-    print(f"  Layout: {best_result['buildings']}")
+    if best_result is not None:
+        print(f"Best valid episode: #{best_result['episode']}")
+        print(f"  Buildings: {best_result['num_buildings']}")
+        print(f"  Quality: {best_result['quality']:.4f}")
+        print(f"  Layout: {best_result['buildings']}")
+    else:
+        print("Best valid episode: none")
     print("=" * 70)
     print(f"\nResults saved to: {output_dir}/")
-    print(f"  - evaluation_summary.json")
-    print(f"  - layouts/best_layout.png")
+    print("  - evaluation_summary.json")
+    if best_save_path is not None:
+        print("  - layouts/best_layout.png")
     if save_all_layouts:
-        print(f"  - layouts/layout_*.png (all episodes)")
+        print("  - layouts/layout_*.png (all episodes)")
     print("=" * 70)
-    
+
     return summary
 
 
@@ -617,9 +832,18 @@ def compare_evaluation_modes(
         verbose=verbose,
     )
     
-    # Compare results
     det_stats = det_summary['statistics']
     stoch_stats = stoch_summary['statistics']
+
+    def stat_value(stats: Dict[str, Dict[str, Optional[float]]], key: str, field: str) -> Optional[float]:
+        """Fetch one nested statistic value."""
+        return stats[key][field]
+
+    def diff_or_none(lhs: Optional[float], rhs: Optional[float]) -> Optional[float]:
+        """Return the numeric difference when both inputs are available."""
+        if lhs is None or rhs is None:
+            return None
+        return lhs - rhs
     
     print("\n" + "=" * 70)
     print("COMPARISON SUMMARY: Deterministic vs Stochastic")
@@ -630,44 +854,87 @@ def compare_evaluation_modes(
     # Buildings comparison
     det_buildings = det_stats['buildings']
     stoch_buildings = stoch_stats['buildings']
-    print(f"{'Buildings (mean)':<25} {det_buildings['mean']:>15.1f} {stoch_buildings['mean']:>15.1f} {stoch_buildings['mean'] - det_buildings['mean']:>+10.1f}")
-    print(f"{'Buildings (max)':<25} {det_buildings['max']:>15d} {stoch_buildings['max']:>15d} {stoch_buildings['max'] - det_buildings['max']:>+10d}")
-    print(f"{'Buildings (min)':<25} {det_buildings['min']:>15d} {stoch_buildings['min']:>15d} {stoch_buildings['min'] - det_buildings['min']:>+10d}")
-    print(f"{'Buildings (std)':<25} {det_buildings['std']:>15.2f} {stoch_buildings['std']:>15.2f} {stoch_buildings['std'] - det_buildings['std']:>+10.2f}")
+    print(
+        f"{'Buildings (mean)':<25} "
+        f"{format_optional_number(det_buildings['mean'], '.1f'):>15} "
+        f"{format_optional_number(stoch_buildings['mean'], '.1f'):>15} "
+        f"{format_optional_number(diff_or_none(stoch_buildings['mean'], det_buildings['mean']), '+.1f'):>10}"
+    )
+    print(
+        f"{'Buildings (max)':<25} "
+        f"{format_optional_number(det_buildings['max'], '.0f'):>15} "
+        f"{format_optional_number(stoch_buildings['max'], '.0f'):>15} "
+        f"{format_optional_number(diff_or_none(stoch_buildings['max'], det_buildings['max']), '+.0f'):>10}"
+    )
+    print(
+        f"{'Buildings (min)':<25} "
+        f"{format_optional_number(det_buildings['min'], '.0f'):>15} "
+        f"{format_optional_number(stoch_buildings['min'], '.0f'):>15} "
+        f"{format_optional_number(diff_or_none(stoch_buildings['min'], det_buildings['min']), '+.0f'):>10}"
+    )
+    print(
+        f"{'Buildings (std)':<25} "
+        f"{format_optional_number(det_buildings['std'], '.2f'):>15} "
+        f"{format_optional_number(stoch_buildings['std'], '.2f'):>15} "
+        f"{format_optional_number(diff_or_none(stoch_buildings['std'], det_buildings['std']), '+.2f'):>10}"
+    )
     
     # Quality comparison
     det_quality = det_stats['quality']
     stoch_quality = stoch_stats['quality']
-    print(f"{'Quality (mean)':<25} {det_quality['mean']:>15.4f} {stoch_quality['mean']:>15.4f} {stoch_quality['mean'] - det_quality['mean']:>+10.4f}")
-    print(f"{'Quality (max)':<25} {det_quality['max']:>15.4f} {stoch_quality['max']:>15.4f} {stoch_quality['max'] - det_quality['max']:>+10.4f}")
+    print(
+        f"{'Quality (mean)':<25} "
+        f"{format_optional_number(det_quality['mean'], '.4f'):>15} "
+        f"{format_optional_number(stoch_quality['mean'], '.4f'):>15} "
+        f"{format_optional_number(diff_or_none(stoch_quality['mean'], det_quality['mean']), '+.4f'):>10}"
+    )
+    print(
+        f"{'Quality (max)':<25} "
+        f"{format_optional_number(det_quality['max'], '.4f'):>15} "
+        f"{format_optional_number(stoch_quality['max'], '.4f'):>15} "
+        f"{format_optional_number(diff_or_none(stoch_quality['max'], det_quality['max']), '+.4f'):>10}"
+    )
     
     # Best episodes
     det_best = det_summary['best_episode']
     stoch_best = stoch_summary['best_episode']
     print("-" * 70)
-    print(f"{'Best Episode Buildings':<25} {det_best['num_buildings']:>15d} {stoch_best['num_buildings']:>15d}")
-    print(f"{'Best Episode Quality':<25} {det_best['quality']:>15.4f} {stoch_best['quality']:>15.4f}")
+    print(
+        f"{'Best Episode Buildings':<25} "
+        f"{format_optional_number(det_best['num_buildings'], '.0f'):>15} "
+        f"{format_optional_number(stoch_best['num_buildings'], '.0f'):>15}"
+    )
+    print(
+        f"{'Best Episode Quality':<25} "
+        f"{format_optional_number(det_best['quality'], '.4f'):>15} "
+        f"{format_optional_number(stoch_best['quality'], '.4f'):>15}"
+    )
     
     # Analysis
     print("\n" + "=" * 70)
     print("ANALYSIS")
     print("=" * 70)
     
-    building_gap = stoch_buildings['max'] - det_buildings['max']
-    if building_gap > 0:
-        print(f"✓ Stochastic exploration found {building_gap} MORE buildings than deterministic!")
+    building_gap = diff_or_none(stoch_buildings['max'], det_buildings['max'])
+    if building_gap is None:
+        print("Comparison gap unavailable because at least one mode had no valid episodes.")
+    elif building_gap > 0:
+        print(f"✓ Stochastic exploration found {int(building_gap)} MORE buildings than deterministic!")
         print(f"  → The model has untapped potential that exploration can unlock.")
     elif building_gap < 0:
-        print(f"✗ Deterministic achieved {-building_gap} more buildings than stochastic max.")
+        print(f"✗ Deterministic achieved {int(-building_gap)} more buildings than stochastic max.")
         print(f"  → The model's learned policy is already optimal.")
     else:
         print(f"= Both modes achieved the same maximum building count.")
     
-    variance_ratio = stoch_buildings['std'] / max(det_buildings['std'], 0.001)
-    if variance_ratio > 2:
-        print(f"⚠ Stochastic has {variance_ratio:.1f}x higher variance - results are inconsistent.")
-    elif det_buildings['std'] < 0.1:
-        print(f"! Deterministic has near-zero variance - policy is fully converged.")
+    det_std = det_buildings['std']
+    stoch_std = stoch_buildings['std']
+    if det_std is not None and stoch_std is not None:
+        variance_ratio = stoch_std / max(det_std, 0.001)
+        if variance_ratio > 2:
+            print(f"⚠ Stochastic has {variance_ratio:.1f}x higher variance - results are inconsistent.")
+        elif det_std < 0.1:
+            print(f"! Deterministic has near-zero variance - policy is fully converged.")
     
     print("=" * 70)
     
@@ -679,11 +946,11 @@ def compare_evaluation_modes(
         'deterministic': det_summary,
         'stochastic': stoch_summary,
         'comparison': {
-            'building_gap': int(stoch_buildings['max'] - det_buildings['max']),
-            'mean_building_diff': float(stoch_buildings['mean'] - det_buildings['mean']),
-            'quality_gap': float(stoch_quality['max'] - det_quality['max']),
-            'stochastic_variance': float(stoch_buildings['std']),
-            'deterministic_variance': float(det_buildings['std']),
+            'building_gap': diff_or_none(stoch_buildings['max'], det_buildings['max']),
+            'mean_building_diff': diff_or_none(stoch_buildings['mean'], det_buildings['mean']),
+            'quality_gap': diff_or_none(stoch_quality['max'], det_quality['max']),
+            'stochastic_variance': stat_value(stoch_stats, 'buildings', 'std'),
+            'deterministic_variance': stat_value(det_stats, 'buildings', 'std'),
         },
         'timestamp': datetime.now().isoformat(),
     }
@@ -699,7 +966,7 @@ def compare_evaluation_modes(
     return comparison
 
 
-def main():
+def main() -> int:
     """Main entry point."""
     args = parse_args()
     
@@ -740,7 +1007,6 @@ def main():
         return 1
     except Exception as e:
         print(f"\nError during evaluation: {e}")
-        import traceback
         traceback.print_exc()
         return 1
 

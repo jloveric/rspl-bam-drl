@@ -1,10 +1,13 @@
 """
-Test script for Building Layout RL System - Phase 1
+Test script for the Building Layout RL system.
 
 Tests environment initialization, action space, constraint validation,
 and basic step functionality.
 """
+import argparse
+import json
 import sys
+from pathlib import Path
 import numpy as np
 import pytest
 
@@ -12,18 +15,32 @@ import pytest
 sys.path.insert(0, '.')
 
 print("=" * 60)
-print("Building Layout RL System - Phase 1 Tests")
+print("Building Layout RL System Tests")
 print("=" * 60)
 
 
 def _spatial_obs(obs):
-    """Return the spatial tensor from a dict observation."""
-    return obs["spatial"]
+    """Return the spatial tensor from either observation format."""
+    if isinstance(obs, dict):
+        return obs["spatial"]
+    return obs
 
 
 def _spatial_space_shape(env) -> tuple:
-    """Return the spatial observation shape from a Dict observation space."""
-    return env.observation_space.spaces["spatial"].shape
+    """Return the spatial observation shape from either observation space."""
+    if hasattr(env.observation_space, "spaces"):
+        return env.observation_space.spaces["spatial"].shape
+    return env.observation_space.shape
+
+
+def _silence_callback_side_effects(callback) -> None:
+    """Disable persistence/sync side effects for focused callback unit tests."""
+    callback._sync_curriculum_to_workers = lambda *args, **kwargs: None  # type: ignore[method-assign]
+    callback._save_checkpoint = lambda *args, **kwargs: None  # type: ignore[method-assign]
+    callback._render_best_layout = lambda *args, **kwargs: None  # type: ignore[method-assign]
+    callback._broadcast_successful_layout = lambda *args, **kwargs: None  # type: ignore[method-assign]
+    callback._set_model_entropy = lambda *args, **kwargs: None  # type: ignore[method-assign]
+    callback.model = type("DummyModel", (), {"ent_coef": callback.base_ent_coef})()
 
 
 def test_direct_grid_mask_parity() -> None:
@@ -168,8 +185,63 @@ def test_large_scene_observation_cap_preserves_full_action_space() -> None:
         env.close()
 
 
-def test_phase1_step_reward_restores_efficiency_and_progressive_terms() -> None:
-    """Default Phase 1 step reward should include the legacy shaping terms."""
+def test_spatial_policy_observation_mode_restores_legacy_tensor() -> None:
+    """Legacy policy mode should expose only the spatial tensor to the CNN."""
+    from gymnasium import spaces
+    from rl.env_wrappers import EpisodeMonitorEnv
+
+    env = EpisodeMonitorEnv(
+        use_mock_simulation=True,
+        scene_path='scenes/scene1_large/scene.yaml',
+        policy_observation_mode='spatial',
+    )
+    env.sync_curriculum_state(curriculum_target=37, best_buildings=37)
+    obs, _info = env.reset(seed=9)
+
+    try:
+        assert isinstance(env.observation_space, spaces.Box)
+        assert isinstance(obs, np.ndarray)
+        assert obs.shape == (4, 200, 200)
+        assert obs.shape == env.observation_space.shape
+    finally:
+        env.close()
+
+
+def test_resolve_policy_config_defaults_to_legacy_for_fresh_training() -> None:
+    """Fresh training should default back to the legacy CNN policy stack."""
+    from rl.train import resolve_policy_config
+
+    args = argparse.Namespace(
+        policy_stack="auto",
+        scene="scenes/scene0_empty_200/scene.yaml",
+        max_observation_dim=200,
+        feature_extractor="auto",
+        feature_dim=0,
+        policy_hidden_dim=0,
+    )
+
+    (
+        policy_stack,
+        policy_type,
+        observation_mode,
+        policy_kwargs,
+        feature_extractor,
+        feature_dim,
+        policy_hidden_dim,
+        _reason,
+    ) = resolve_policy_config(args)
+
+    assert policy_stack == "legacy-cnn"
+    assert policy_type == "CnnPolicy"
+    assert observation_mode == "spatial"
+    assert policy_kwargs == {"normalize_images": False}
+    assert feature_extractor == "SB3-NatureCNN"
+    assert feature_dim is None
+    assert policy_hidden_dim is None
+
+
+def test_step_reward_restores_efficiency_and_progressive_terms() -> None:
+    """Default step reward should include the legacy shaping terms."""
     from envs.building_layout_env import BuildingLayoutEnv
 
     env = BuildingLayoutEnv(use_mock_simulation=True)
@@ -185,8 +257,8 @@ def test_phase1_step_reward_restores_efficiency_and_progressive_terms() -> None:
         env.close()
 
 
-def test_phase1_terminal_reward_defaults_to_legacy_count_signal() -> None:
-    """Default Phase 1 terminal reward should restore the building-count signal."""
+def test_terminal_reward_defaults_to_legacy_count_signal() -> None:
+    """Default terminal reward should restore the building-count signal."""
     from envs.building_layout_env import BuildingLayoutEnv
 
     env = BuildingLayoutEnv(use_mock_simulation=True)
@@ -214,13 +286,12 @@ def test_similarity_bonus_stays_active_near_frontier() -> None:
         env.close()
 
 
-def test_similarity_bonus_activates_during_curriculum_catchup() -> None:
-    """Early catch-up should get similarity guidance when a reference layout exists."""
+def test_guided_start_only_activates_near_frontier() -> None:
+    """Historical guided starts should remain off during early curriculum catch-up."""
     from rl.env_wrappers import EpisodeMonitorEnv
 
     env = EpisodeMonitorEnv(use_mock_simulation=True)
     try:
-        env.sync_curriculum_state(curriculum_target=30, best_buildings=36)
         env.set_reference_layout(
             [
                 (20, 20, 0.0),
@@ -230,30 +301,8 @@ def test_similarity_bonus_activates_during_curriculum_catchup() -> None:
             ],
             building_count=36,
         )
-        assert env._should_apply_similarity_bonus(29)
-        assert env._should_apply_similarity_bonus(30)
-        assert not env._should_apply_similarity_bonus(31)
-    finally:
-        env.close()
-
-
-def test_guided_start_activates_during_curriculum_catchup() -> None:
-    """Early catch-up should be allowed to use capped guided starts."""
-    from rl.env_wrappers import EpisodeMonitorEnv
-
-    env = EpisodeMonitorEnv(use_mock_simulation=True)
-    try:
         env.sync_curriculum_state(curriculum_target=30, best_buildings=36)
-        env.set_reference_layout(
-            [
-                (20, 20, 0.0),
-                (40, 40, 0.0),
-                (60, 60, 0.0),
-                (80, 80, 0.0),
-            ],
-            building_count=36,
-        )
-        assert env._should_offer_guided_start()
+        assert not env._should_offer_guided_start()
 
         env.sync_curriculum_state(curriculum_target=35, best_buildings=36)
         assert env._should_offer_guided_start()
@@ -261,233 +310,208 @@ def test_guided_start_activates_during_curriculum_catchup() -> None:
         env.close()
 
 
-def test_early_guided_prefix_preserves_curriculum_reserve() -> None:
-    """Early guided starts must leave at least one building for the policy to place."""
+def test_guided_start_prefers_fast_grid_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Guided starts should reuse the fast grid path instead of legacy simulator calls."""
     from rl.env_wrappers import EpisodeMonitorEnv
 
-    env = EpisodeMonitorEnv(use_mock_simulation=True)
-    old_min_reference = EpisodeMonitorEnv.min_reference_buildings_for_guided
-    old_prefix_reserve = EpisodeMonitorEnv.early_guided_prefix_reserve
+    env = EpisodeMonitorEnv(use_mock_simulation=False)
     try:
-        EpisodeMonitorEnv.min_reference_buildings_for_guided = 2
-        EpisodeMonitorEnv.early_guided_prefix_reserve = 1
-        env.reset(seed=5)
-        env.sync_curriculum_state(curriculum_target=10, best_buildings=16)
-        env.set_reference_layout(
-            [(20 + 20 * i, 20 + 10 * i, 0.0) for i in range(16)],
-            building_count=16,
+        obs, info = env.reset(seed=17)
+        full_sun_grid = np.full((env.site_height, env.site_width), 480.0, dtype=np.float32)
+
+        monkeypatch.setattr(
+            env,
+            "_select_guided_start_positions",
+            lambda: [(40, 40), (120, 120)],
+        )
+        monkeypatch.setattr(
+            env,
+            "_compute_guided_start_sunlight_grid",
+            lambda buildings: full_sun_grid,
         )
 
-        start_positions = env._select_guided_start_positions()
-        assert start_positions
-        assert len(start_positions) <= 9
+        def _fail_legacy_simulator(*_args, **_kwargs) -> None:
+            raise AssertionError("legacy guided-start simulator path should not be used")
 
-        env.sync_curriculum_state(curriculum_target=2, best_buildings=3)
-        env.set_reference_layout(
-            [
-                (20, 20, 0.0),
-                (40, 40, 0.0),
-                (60, 60, 0.0),
-            ],
-            building_count=3,
-        )
-        start_positions = env._select_guided_start_positions()
-        assert start_positions
-        assert len(start_positions) <= 1
+        monkeypatch.setattr(env.simulator, "run_simulation", _fail_legacy_simulator)
+        monkeypatch.setattr(env.simulator, "get_sunlight_matrix", _fail_legacy_simulator)
 
-        env.sync_curriculum_state(curriculum_target=1, best_buildings=2)
-        env.set_reference_layout(
-            [
-                (20, 20, 0.0),
-                (40, 40, 0.0),
-            ],
-            building_count=2,
-        )
-        assert not env._should_offer_guided_start()
-    finally:
-        EpisodeMonitorEnv.min_reference_buildings_for_guided = old_min_reference
-        EpisodeMonitorEnv.early_guided_prefix_reserve = old_prefix_reserve
-        env.close()
+        guided_result = env._try_guided_start(obs, info)
 
-
-def test_new_reference_layout_rearms_annealed_guidance_counters() -> None:
-    """A newly broadcast best layout should reset worker-local annealing counters."""
-    from rl.env_wrappers import EpisodeMonitorEnv
-
-    env = EpisodeMonitorEnv(use_mock_simulation=True)
-    try:
-        env.sync_curriculum_state(curriculum_target=30, best_buildings=36)
-        env.set_reference_layout(
-            [
-                (20, 20, 0.0),
-                (40, 40, 0.0),
-                (60, 60, 0.0),
-                (80, 80, 0.0),
-            ],
-            building_count=36,
-        )
-        first_generation = env._reference_generation
-        env._guided_episodes_since_reference = 3
-        env._guided_placements_since_reference = 6
-
-        env.set_reference_layout(
-            [
-                (25, 25, 0.0),
-                (45, 45, 0.0),
-                (65, 65, 0.0),
-                (85, 85, 0.0),
-                (105, 105, 0.0),
-            ],
-            building_count=37,
-        )
-
-        assert env._reference_generation == first_generation + 1
-        assert env._guided_episodes_since_reference == 0
-        assert env._guided_placements_since_reference == 0
+        assert guided_result is not None
+        _guided_obs, guided_info = guided_result
+        assert guided_info["guided_start"] is True
+        assert guided_info["guided_start_buildings"] == 2
+        assert env._using_guided_start is True
+        assert len(env.buildings) == 2
+        assert env.sunlight_duration_grid is not None
+        assert np.array_equal(env.sunlight_duration_grid, full_sun_grid)
     finally:
         env.close()
 
 
-def test_early_guided_probability_decays_after_guided_resets() -> None:
-    """Early guided-start probability should decay after repeated guided resets."""
-    from rl.env_wrappers import EpisodeMonitorEnv
-
-    env = EpisodeMonitorEnv(use_mock_simulation=True)
-    old_guided = EpisodeMonitorEnv.guided_exploration_prob
-    old_early_guided = EpisodeMonitorEnv.early_guided_exploration_prob
-    old_episode_budget = EpisodeMonitorEnv.early_guided_episode_budget
-    old_decay_floor = EpisodeMonitorEnv.early_guidance_decay_floor
-    try:
-        env.sync_curriculum_state(
-            curriculum_target=30,
-            best_buildings=36,
-            curriculum_config={
-                "guided_exploration_prob": 0.15,
-                "early_guided_exploration_prob": 0.35,
-                "early_guided_episode_budget": 4,
-                "early_guidance_decay_floor": 0.25,
-            },
-        )
-        env.set_reference_layout(
-            [
-                (20, 20, 0.0),
-                (40, 40, 0.0),
-                (60, 60, 0.0),
-                (80, 80, 0.0),
-            ],
-            building_count=36,
-        )
-
-        initial_prob = env._get_active_guided_exploration_prob()
-        env._guided_episodes_since_reference = 2
-        mid_prob = env._get_active_guided_exploration_prob()
-        env._guided_episodes_since_reference = 4
-        floor_prob = env._get_active_guided_exploration_prob()
-
-        assert np.isclose(initial_prob, 0.35)
-        assert np.isclose(mid_prob, 0.275)
-        assert np.isclose(floor_prob, 0.20)
-        assert floor_prob < mid_prob < initial_prob
-    finally:
-        EpisodeMonitorEnv.guided_exploration_prob = old_guided
-        EpisodeMonitorEnv.early_guided_exploration_prob = old_early_guided
-        EpisodeMonitorEnv.early_guided_episode_budget = old_episode_budget
-        EpisodeMonitorEnv.early_guidance_decay_floor = old_decay_floor
-        env.close()
-
-
-def test_early_similarity_bonus_decays_after_assisted_placements() -> None:
-    """Early similarity bonus should decay after repeated assisted placements."""
-    from rl.env_wrappers import EpisodeMonitorEnv
-
-    env = EpisodeMonitorEnv(use_mock_simulation=True)
-    old_reference_bonus = EpisodeMonitorEnv.reference_similarity_bonus
-    old_early_reference_bonus = EpisodeMonitorEnv.early_reference_similarity_bonus
-    old_placement_budget = EpisodeMonitorEnv.early_similarity_placement_budget
-    old_decay_floor = EpisodeMonitorEnv.early_guidance_decay_floor
-    try:
-        env.sync_curriculum_state(
-            curriculum_target=30,
-            best_buildings=36,
-            curriculum_config={
-                "reference_similarity_bonus": 0.5,
-                "early_reference_similarity_bonus": 0.75,
-                "early_similarity_placement_budget": 12,
-                "early_guidance_decay_floor": 0.25,
-            },
-        )
-        env.set_reference_layout(
-            [
-                (20, 20, 0.0),
-                (40, 40, 0.0),
-                (60, 60, 0.0),
-                (80, 80, 0.0),
-            ],
-            building_count=36,
-        )
-
-        initial_bonus = env._get_active_reference_similarity_bonus()
-        for _ in range(6):
-            env._record_similarity_guidance_use(0.1)
-        mid_bonus = env._get_active_reference_similarity_bonus()
-        for _ in range(6):
-            env._record_similarity_guidance_use(0.1)
-        floor_bonus = env._get_active_reference_similarity_bonus()
-
-        assert np.isclose(initial_bonus, 0.75)
-        assert np.isclose(mid_bonus, 0.65625)
-        assert np.isclose(floor_bonus, 0.5625)
-        assert floor_bonus < mid_bonus < initial_bonus
-    finally:
-        EpisodeMonitorEnv.reference_similarity_bonus = old_reference_bonus
-        EpisodeMonitorEnv.early_reference_similarity_bonus = old_early_reference_bonus
-        EpisodeMonitorEnv.early_similarity_placement_budget = old_placement_budget
-        EpisodeMonitorEnv.early_guidance_decay_floor = old_decay_floor
-        env.close()
-
-
-def test_similarity_guidance_accounting_matches_step_paths(
+def test_guided_start_refreshes_geometric_cache_for_deferred_steps(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Similarity annealing should advance once in both step paths."""
-    from envs.building_layout_env import BuildingLayoutEnv
+    """Deferred updates must keep guided-start prefix buildings in the geometry cache."""
     from rl.env_wrappers import EpisodeMonitorEnv
 
-    env = EpisodeMonitorEnv(use_mock_simulation=True)
+    env = EpisodeMonitorEnv(
+        use_mock_simulation=True,
+        scene_path='scenes/scene0_empty_200/scene.yaml',
+        deferred_simulation=True,
+    )
     try:
-        obs, _ = env.reset(seed=11)
-        env.sync_curriculum_state(curriculum_target=30, best_buildings=36)
-        env.set_reference_layout(
-            [
-                (20, 20, 0.0),
-                (40, 40, 0.0),
-                (60, 60, 0.0),
-                (80, 80, 0.0),
-            ],
-            building_count=36,
+        obs, info = env.reset(seed=11)
+        monkeypatch.setattr(
+            env,
+            "_select_guided_start_positions",
+            lambda: [(68, 135), (117, 114)],
         )
 
-        def fake_step(self, action: int):
-            del action
-            self.buildings = [(20, 20, 0.0)]
-            info = {"placement_valid": True, "valid_actions_remaining": 10}
-            return obs, 0.0, False, False, info
+        guided_result = env._try_guided_start(obs, info)
 
-        def fake_finalize(self):
-            self.buildings = [(20, 20, 0.0)]
-            info = {"placement_valid": True, "valid_actions_remaining": 10}
-            return obs, 0.0, False, False, info
+        assert guided_result is not None
+        _guided_obs, guided_info = guided_result
+        assert guided_info["guided_start"] is True
+        assert guided_info["guided_start_buildings"] == 2
 
-        monkeypatch.setattr(BuildingLayoutEnv, "step", fake_step)
-        env.step(0)
-        assert env._guided_placements_since_reference == 1
+        full_mask = env._compute_geometric_mask_1d()
+        assert env._geometric_mask_cached is not None
+        assert np.array_equal(env._geometric_mask_cached, full_mask)
 
-        env._guided_placements_since_reference = 0
-        monkeypatch.setattr(BuildingLayoutEnv, "finalize_step", fake_finalize)
-        env.finalize_step()
-        assert env._guided_placements_since_reference == 1
+        safe_action = env._coords_to_action(183, 91, 0.0)
+        overlap_action = env._coords_to_action(63, 135, 0.0)
+
+        assert env._check_placement_validity(183, 91, 0.0) == (True, None)
+        assert env._check_placement_validity(63, 135, 0.0) == (False, "overlap")
+        assert not bool(env.action_mask_1d[overlap_action])
+
+        env.step_deferred(safe_action)
+        env.apply_batched_simulation_result(
+            np.full((env.site_height, env.site_width), 480.0, dtype=np.float32)
+        )
+        _obs, _reward, _terminated, _truncated, step_info = env.finalize_step()
+
+        assert step_info["placement_valid"] is True
+        assert not bool(env.action_mask_1d[overlap_action])
     finally:
         env.close()
+
+
+def test_guided_start_rollback_restores_geometric_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Guided-start rollback must restore the pre-attempt geometric cache."""
+    from rl.env_wrappers import EpisodeMonitorEnv
+
+    env = EpisodeMonitorEnv(
+        use_mock_simulation=True,
+        scene_path='scenes/scene0_empty_200/scene.yaml',
+        deferred_simulation=True,
+    )
+    try:
+        obs, info = env.reset(seed=13)
+        original_cache = env._geometric_mask_cached.copy()
+        original_action_mask = env.action_mask_1d.copy()
+
+        monkeypatch.setattr(
+            env,
+            "_select_guided_start_positions",
+            lambda: [(68, 135), (117, 114)],
+        )
+        monkeypatch.setattr(
+            env,
+            "_get_observation",
+            lambda: (_ for _ in ()).throw(RuntimeError("guided-start rollback probe")),
+        )
+
+        guided_result = env._try_guided_start(obs, info)
+
+        assert guided_result is None
+        assert env.buildings == []
+        assert env._using_guided_start is False
+        assert np.array_equal(env._geometric_mask_cached, original_cache)
+        assert np.array_equal(env.action_mask_1d, original_action_mask)
+    finally:
+        env.close()
+
+
+def test_guided_start_prewarm_runs_once_per_cache_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Guided-start prewarm should only execute one real warmup per shared cache key."""
+    from rl.env_wrappers import EpisodeMonitorEnv
+
+    env = EpisodeMonitorEnv(use_mock_simulation=False)
+    key = env._get_guided_start_analyzer_cache_key()
+
+    class FakeAnalyzer:
+        def __init__(self) -> None:
+            self.device = type("FakeDevice", (), {"type": "cpu"})()
+            self.shadow_calls = 0
+            self.ray_calls = 0
+
+        def analyze_batched_shadow(self, _layouts):
+            self.shadow_calls += 1
+            return [np.full((env.site_height, env.site_width), 480.0, dtype=np.float32)]
+
+        def analyze_batched(self, _layouts):
+            self.ray_calls += 1
+            return [np.full((env.site_height, env.site_width), 480.0, dtype=np.float32)]
+
+    fake_analyzer = FakeAnalyzer()
+
+    try:
+        EpisodeMonitorEnv._guided_start_analyzer_warm_keys.discard(key)
+        monkeypatch.setattr(env, "_get_guided_start_analyzer", lambda: fake_analyzer)
+
+        env.prewarm_guided_start_resources()
+        env.prewarm_guided_start_resources()
+
+        assert fake_analyzer.shadow_calls == 1
+        assert fake_analyzer.ray_calls == 0
+        assert key in EpisodeMonitorEnv._guided_start_analyzer_warm_keys
+    finally:
+        EpisodeMonitorEnv._guided_start_analyzer_warm_keys.discard(key)
+        env.close()
+
+
+def test_guided_start_cache_re_registers_after_reset_tracking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Live envs should re-register shared analyzer refs after reset_tracking clears caches."""
+    import rl.env_wrappers as env_wrappers_module
+    from rl.env_wrappers import EpisodeMonitorEnv
+
+    class FakeAnalyzer:
+        def __init__(self, *_args, **_kwargs) -> None:
+            self.device = type("FakeDevice", (), {"type": "cpu"})()
+
+    monkeypatch.setattr(env_wrappers_module, "BatchedSunlightAnalyzer", FakeAnalyzer)
+
+    EpisodeMonitorEnv.reset_tracking()
+    env_a = EpisodeMonitorEnv(use_mock_simulation=False)
+    env_b = EpisodeMonitorEnv(use_mock_simulation=False)
+    key = env_a._get_guided_start_analyzer_cache_key()
+
+    try:
+        analyzer_a = env_a._get_guided_start_analyzer()
+        analyzer_b = env_b._get_guided_start_analyzer()
+        assert analyzer_a is analyzer_b
+        assert EpisodeMonitorEnv._guided_start_analyzer_refs[key] == 2
+
+        EpisodeMonitorEnv.reset_tracking()
+        assert key not in EpisodeMonitorEnv._guided_start_analyzer_cache
+
+        analyzer_a = env_a._get_guided_start_analyzer()
+        analyzer_b = env_b._get_guided_start_analyzer()
+        assert analyzer_a is analyzer_b
+        assert EpisodeMonitorEnv._guided_start_analyzer_refs[key] == 2
+    finally:
+        env_a.close()
+        env_b.close()
+        EpisodeMonitorEnv.reset_tracking()
 
 
 def test_helper_shaping_stays_active_from_start() -> None:
@@ -625,32 +649,1461 @@ def test_low_targets_still_use_standard_terminal_adjustment_scales() -> None:
         env.close()
 
 
-def test_phase1_controller_uses_standard_window_and_threshold(tmp_path) -> None:
-    """The restored controller should always use the standard strict window."""
+def test_near_target_bonus_respects_closing_band_scale() -> None:
+    """Dense shaping should grow as the agent closes the final curriculum gap."""
+    from rl.env_wrappers import EpisodeMonitorEnv
+
+    env = EpisodeMonitorEnv(use_mock_simulation=True)
+    old_band = EpisodeMonitorEnv.curriculum_band
+    old_bonus = EpisodeMonitorEnv.near_target_bonus_scale
+    try:
+        EpisodeMonitorEnv.curriculum_band = 2
+        EpisodeMonitorEnv.near_target_bonus_scale = 0.6
+        env.sync_curriculum_state(curriculum_target=9, best_buildings=11)
+
+        lower_band_bonus = env._compute_near_target_bonus(7, 9)
+        upper_band_bonus = env._compute_near_target_bonus(8, 9)
+
+        assert lower_band_bonus > 0.0
+        assert upper_band_bonus > lower_band_bonus
+        assert np.isclose(env._compute_near_target_bonus(6, 9), 0.0)
+        assert np.isclose(env._compute_near_target_bonus(9, 9), 0.0)
+    finally:
+        EpisodeMonitorEnv.curriculum_band = old_band
+        EpisodeMonitorEnv.near_target_bonus_scale = old_bonus
+        env.close()
+
+
+def test_step_reports_near_target_bonus_when_enabled() -> None:
+    """A valid placement inside the closing band should expose a dense bonus."""
+    from rl.env_wrappers import EpisodeMonitorEnv
+
+    env = EpisodeMonitorEnv(use_mock_simulation=True)
+    old_band = EpisodeMonitorEnv.curriculum_band
+    old_bonus = EpisodeMonitorEnv.near_target_bonus_scale
+    try:
+        EpisodeMonitorEnv.curriculum_band = 1
+        EpisodeMonitorEnv.near_target_bonus_scale = 0.4
+        env.sync_curriculum_state(curriculum_target=2, best_buildings=3)
+        env.reset(seed=123)
+
+        action = int(np.where(env.get_action_mask())[0][0])
+        _obs, _reward, _terminated, _truncated, info = env.step(action)
+
+        assert info["placement_valid"] is True
+        assert info["near_target_bonus"] == pytest.approx(0.4)
+    finally:
+        EpisodeMonitorEnv.curriculum_band = old_band
+        EpisodeMonitorEnv.near_target_bonus_scale = old_bonus
+        env.close()
+
+
+def test_near_target_bonus_uses_early_scale_during_catchup() -> None:
+    """Catch-up guidance should switch dense near-target shaping to the early scale."""
+    from rl.env_wrappers import EpisodeMonitorEnv
+
+    env = EpisodeMonitorEnv(use_mock_simulation=True)
+    old_band = EpisodeMonitorEnv.curriculum_band
+    old_bonus = EpisodeMonitorEnv.near_target_bonus_scale
+    old_early_bonus = EpisodeMonitorEnv.early_near_target_bonus_scale
+    try:
+        EpisodeMonitorEnv.curriculum_band = 2
+        EpisodeMonitorEnv.near_target_bonus_scale = 0.2
+        EpisodeMonitorEnv.early_near_target_bonus_scale = 0.5
+        env.set_reference_layout(
+            [
+                (20, 20, 0.0),
+                (40, 40, 0.0),
+                (60, 60, 0.0),
+                (80, 80, 0.0),
+            ],
+            building_count=36,
+        )
+        env.sync_curriculum_state(curriculum_target=30, best_buildings=36)
+        assert env._get_training_regime() == "early_catchup"
+        assert env._get_active_near_target_bonus_scale() == pytest.approx(0.5)
+
+        env.sync_curriculum_state(curriculum_target=35, best_buildings=36)
+        assert env._get_training_regime() == "frontier"
+        assert env._get_active_near_target_bonus_scale() == pytest.approx(0.2)
+    finally:
+        EpisodeMonitorEnv.curriculum_band = old_band
+        EpisodeMonitorEnv.near_target_bonus_scale = old_bonus
+        EpisodeMonitorEnv.early_near_target_bonus_scale = old_early_bonus
+        env.close()
+
+
+def test_worker_curriculum_config_round_trips_plateau_rescue_fields(tmp_path) -> None:
+    """Rescue-mode sync should expose boosted guidance and replay payloads to workers."""
+    from rl.env_wrappers import EpisodeMonitorEnv
     from rl.train import TerminationCallback
 
     callback = TerminationCallback(
         save_dir=str(tmp_path / "models"),
         layouts_dir=str(tmp_path / "layouts"),
         output_dir=str(tmp_path / "results"),
-        is_phase2=False,
+    )
+    _silence_callback_side_effects(callback)
+    callback.curriculum_target = 6
+    callback.best_buildings = 8
+    callback.curriculum_band = 2
+    callback.near_target_bonus_scale = 0.2
+    callback.plateau_rescue_active = True
+    callback.plateau_rescue_guided_exploration_prob = 0.35
+    callback.plateau_rescue_guided_frontier_multiplier = 3.0
+    callback.plateau_rescue_reference_similarity_bonus = 0.9
+    callback.plateau_rescue_near_target_bonus_scale = 0.45
+    callback.plateau_rescue_replay_candidates = 2
+    callback.successful_layouts = {
+        5: [[(20, 20), (40, 40), (60, 60)]],
+        4: [[(25, 25), (45, 45)]],
+    }
+
+    env = EpisodeMonitorEnv(use_mock_simulation=True)
+    old_config = env.get_synced_curriculum_config().copy()
+    try:
+        sync_config = callback._get_worker_curriculum_config()
+        rescue_payload = callback._get_worker_rescue_layout_payload()
+        env.sync_curriculum_state(
+            curriculum_target=callback.curriculum_target,
+            best_buildings=callback.best_buildings,
+            curriculum_config=sync_config,
+        )
+        env.set_rescue_layouts(rescue_payload)
+
+        synced_config = env.get_synced_curriculum_config()
+        assert synced_config["plateau_rescue_active"] is True
+        assert synced_config["guided_exploration_prob"] == pytest.approx(0.35)
+        assert synced_config["early_guided_exploration_prob"] == pytest.approx(0.35)
+        assert synced_config["guided_frontier_multiplier"] == pytest.approx(3.0)
+        assert synced_config["reference_similarity_bonus"] == pytest.approx(0.9)
+        assert synced_config["early_reference_similarity_bonus"] == pytest.approx(0.9)
+        assert synced_config["near_target_bonus_scale"] == pytest.approx(0.45)
+        assert synced_config["early_near_target_bonus_scale"] == pytest.approx(0.45)
+        assert env.get_rescue_layout_count() == len(rescue_payload)
+    finally:
+        env.sync_curriculum_state(
+            curriculum_target=1,
+            best_buildings=0,
+            curriculum_config=old_config,
+        )
+        env.set_rescue_layouts([])
+        env.close()
+
+
+def test_plateau_rescue_prefers_near_miss_guidance_layout() -> None:
+    """An active plateau rescue should guide the episode from near-miss layouts."""
+    from rl.env_wrappers import EpisodeMonitorEnv
+
+    env = EpisodeMonitorEnv(use_mock_simulation=True)
+    old_config = env.get_synced_curriculum_config().copy()
+    rescue_layout = [(25, 25), (55, 55), (85, 85)]
+    try:
+        env.sync_curriculum_state(
+            curriculum_target=4,
+            best_buildings=6,
+            curriculum_config={
+                **old_config,
+                "plateau_rescue_active": True,
+            },
+        )
+        env.set_reference_layout(
+            [
+                (20, 20, 0.0),
+                (40, 40, 0.0),
+                (60, 60, 0.0),
+                (80, 80, 0.0),
+            ],
+            building_count=6,
+        )
+        env.set_rescue_layouts([rescue_layout])
+        env.reset(seed=7)
+
+        assert env._get_guidance_layout() == rescue_layout
+        assert env.get_rescue_layout_count() == 1
+    finally:
+        env.sync_curriculum_state(
+            curriculum_target=1,
+            best_buildings=0,
+            curriculum_config=old_config,
+        )
+        env.set_rescue_layouts([])
+        env.close()
+
+
+def test_controller_switches_between_curriculum_regimes(tmp_path) -> None:
+    """The callback should expose early, standard, and frontier regimes."""
+    from rl.train import TerminationCallback
+
+    callback = TerminationCallback(
+        save_dir=str(tmp_path / "models"),
+        layouts_dir=str(tmp_path / "layouts"),
+        output_dir=str(tmp_path / "results"),
     )
 
     callback.reliability_window = 100
     callback.curriculum_threshold = 0.8
     callback.early_reliability_window = 20
     callback.early_curriculum_threshold = 0.6
+    callback.early_curriculum_step = 2
     callback.fast_start_target_max = 4
+    callback.frontier_activation_buildings = 8
+    callback.near_frontier_gap = 1
 
     callback.curriculum_target = 3
-    assert callback._get_phase1_regime() == "standard"
+    assert callback._get_training_regime() == "early_catchup"
+    assert callback._get_active_curriculum_window() == 20
+    assert np.isclose(callback._get_active_curriculum_threshold(), 0.6)
+    assert callback._get_active_curriculum_step() == 2
+
+    callback.best_buildings = 7
+    callback.curriculum_target = 5
+    assert callback._get_training_regime() == "standard"
     assert callback._get_active_curriculum_window() == 100
     assert np.isclose(callback._get_active_curriculum_threshold(), 0.8)
 
-    callback.curriculum_target = 4
-    assert callback._get_phase1_regime() == "standard"
-    assert callback._get_active_curriculum_window() == 100
-    assert np.isclose(callback._get_active_curriculum_threshold(), 0.8)
+    callback.best_buildings = 8
+    callback.curriculum_target = 7
+    assert callback._get_training_regime() == "frontier_mastery"
+
+
+def test_curriculum_advancement_respects_ceiling_and_step(tmp_path) -> None:
+    """Curriculum graduation should honor both the active step and the target ceiling."""
+    from rl.train import TerminationCallback
+
+    callback = TerminationCallback(
+        save_dir=str(tmp_path / "models"),
+        layouts_dir=str(tmp_path / "layouts"),
+        output_dir=str(tmp_path / "results"),
+    )
+    _silence_callback_side_effects(callback)
+    callback.reliability_window = 4
+    callback.curriculum_threshold = 0.75
+    callback.early_reliability_window = 4
+    callback.early_curriculum_threshold = 0.75
+    callback.early_curriculum_step = 3
+    callback.fast_start_target_max = 5
+    callback.early_target_lead = 1
+    callback.curriculum_target = 2
+    callback.best_buildings = 3
+
+    for _ in range(4):
+        callback._record_episode_result(2)
+
+    assert callback.curriculum_target == 4
+    assert callback.curriculum_advanced_at_episode == 4
+
+
+def test_callback_records_near_target_progress_metrics(tmp_path) -> None:
+    """Near-target helper metrics should be populated instead of zeroed."""
+    from rl.train import TerminationCallback
+
+    callback = TerminationCallback(
+        save_dir=str(tmp_path / "models"),
+        layouts_dir=str(tmp_path / "layouts"),
+        output_dir=str(tmp_path / "results"),
+    )
+    _silence_callback_side_effects(callback)
+    callback.reliability_window = 4
+    callback.curriculum_threshold = 0.8
+    callback.curriculum_band = 2
+    callback.curriculum_target = 5
+    callback.best_buildings = 6
+
+    for count in [4, 4, 5, 3]:
+        callback._record_episode_result(count)
+
+    assert callback.last_curriculum_success_pct == pytest.approx(0.25)
+    assert callback.last_near_target_curriculum_pct == pytest.approx(0.75)
+    assert callback.last_near_target_best_pct == pytest.approx(0.75)
+
+
+def test_frontier_extension_starts_and_completes_before_termination(tmp_path) -> None:
+    """Reliable frontier mastery should run a bounded extension before stopping."""
+    from rl.train import TerminationCallback
+
+    callback = TerminationCallback(
+        save_dir=str(tmp_path / "models"),
+        layouts_dir=str(tmp_path / "layouts"),
+        output_dir=str(tmp_path / "results"),
+    )
+    _silence_callback_side_effects(callback)
+    callback.reliability_window = 4
+    callback.curriculum_threshold = 0.75
+    callback.termination_threshold = 0.75
+    callback.frontier_activation_buildings = 5
+    callback.near_frontier_gap = 0
+    callback.frontier_extra_episodes = 2
+    callback.frontier_entropy_multiplier = 2.0
+    callback.curriculum_target = 5
+    callback.best_buildings = 5
+
+    for _ in range(4):
+        callback._record_episode_result(5)
+
+    assert callback.frontier_extension_active is True
+    assert callback.termination_triggered is False
+    assert callback.current_ent_coef == pytest.approx(callback.base_ent_coef * 2.0)
+
+    callback._record_episode_result(5)
+    assert callback.frontier_extension_active is True
+    assert callback.termination_triggered is False
+
+    callback._record_episode_result(5)
+    assert callback.frontier_extension_active is False
+    assert callback.termination_triggered is True
+    assert callback.training_stop_reason == "reliability_achieved"
+
+
+def test_render_skips_training_sunlight_overlay_by_default(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    """Best-layout renders should not run blocking sunlight recomputation by default."""
+    import rl.train as train_module
+    import utils.visualize as visualize_module
+    from rl.train import TerminationCallback
+
+    callback = TerminationCallback(
+        save_dir=str(tmp_path / "models"),
+        layouts_dir=str(tmp_path / "layouts"),
+        output_dir=str(tmp_path / "results"),
+        scene_path='scenes/scene1_large/scene.yaml',
+    )
+    callback.best_layout = [(20, 20), (80, 80), (140, 140)]
+    callback._cached_site_width = 400
+    callback._cached_site_height = 400
+
+    captured = {}
+    expected_scene_mask = np.ones((8, 8), dtype=bool)
+
+    def fake_visualize_layout_with_quality(**kwargs) -> None:
+        captured.update(kwargs)
+        Path(kwargs["save_path"]).write_text("rendered", encoding="utf-8")
+
+    monkeypatch.setattr(train_module, "RENDER_TRAINING_SUNLIGHT", False)
+    monkeypatch.setattr(callback, "_get_scene_obstacles", lambda: [])
+    monkeypatch.setattr(callback, "_get_scene_mask", lambda: expected_scene_mask)
+    monkeypatch.setattr(
+        callback,
+        "_get_render_simulator",
+        lambda _obstacles: (_ for _ in ()).throw(AssertionError("sunlight render should be skipped")),
+    )
+    monkeypatch.setattr(
+        visualize_module,
+        "visualize_layout_with_quality",
+        fake_visualize_layout_with_quality,
+    )
+
+    callback._render_best_layout(num_buildings=3, episode=1)
+
+    assert captured["sunlight_map"] is None
+    assert captured["scene_mask"] is expected_scene_mask
+    assert captured["site_width"] == 400
+    assert captured["site_height"] == 400
+    assert (tmp_path / "layouts" / "best_3b_ep1.png").exists()
+
+
+def test_render_uses_cached_best_sunlight_grid(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    """New-best renders should reuse the worker-provided sunlight map."""
+    import rl.train as train_module
+    import utils.visualize as visualize_module
+    from rl.train import TerminationCallback
+
+    callback = TerminationCallback(
+        save_dir=str(tmp_path / "models"),
+        layouts_dir=str(tmp_path / "layouts"),
+        output_dir=str(tmp_path / "results"),
+        scene_path='scenes/scene1_large/scene.yaml',
+    )
+    callback.best_layout = [(20, 20), (80, 80), (140, 140)]
+    callback.best_sunlight_grid = np.full((400, 400), 0.75, dtype=np.float32)
+    callback._cached_site_width = 400
+    callback._cached_site_height = 400
+
+    captured = {}
+    expected_scene_mask = np.ones((8, 8), dtype=bool)
+
+    def fake_visualize_layout_with_quality(**kwargs) -> None:
+        captured.update(kwargs)
+        Path(kwargs["save_path"]).write_text("rendered", encoding="utf-8")
+
+    monkeypatch.setattr(train_module, "RENDER_TRAINING_SUNLIGHT", False)
+    monkeypatch.setattr(callback, "_get_scene_obstacles", lambda: [])
+    monkeypatch.setattr(callback, "_get_scene_mask", lambda: expected_scene_mask)
+    monkeypatch.setattr(
+        callback,
+        "_get_render_simulator",
+        lambda _obstacles: (_ for _ in ()).throw(AssertionError("simulator should not be called")),
+    )
+    monkeypatch.setattr(
+        visualize_module,
+        "visualize_layout_with_quality",
+        fake_visualize_layout_with_quality,
+    )
+
+    callback._render_best_layout(num_buildings=3, episode=1)
+
+    assert captured["sunlight_map"] is not None
+    assert captured["scene_mask"] is expected_scene_mask
+    assert captured["sunlight_map"].shape == (400, 400)
+    assert np.allclose(captured["sunlight_map"], 0.75)
+    assert (tmp_path / "layouts" / "best_3b_ep1.png").exists()
+
+
+def test_new_record_stores_best_sunlight_grid(tmp_path) -> None:
+    """New-best callback state should preserve the worker-provided sunlight map."""
+    from rl.train import TerminationCallback
+
+    callback = TerminationCallback(
+        save_dir=str(tmp_path / "models"),
+        layouts_dir=str(tmp_path / "layouts"),
+        output_dir=str(tmp_path / "results"),
+    )
+    callback._sync_curriculum_to_workers = lambda *args, **kwargs: None  # type: ignore[method-assign]
+    callback._broadcast_successful_layout = lambda *args, **kwargs: None  # type: ignore[method-assign]
+    callback._save_checkpoint = lambda *args, **kwargs: None  # type: ignore[method-assign]
+    callback._reset_entropy = lambda *args, **kwargs: None  # type: ignore[method-assign]
+    callback._render_best_layout = lambda *args, **kwargs: None  # type: ignore[method-assign]
+
+    sunlight_grid = np.full((16, 16), 0.5, dtype=np.float16)
+    callback._record_episode_result(
+        5,
+        building_positions=[(20, 20), (80, 80)],
+        sunlight_grid=sunlight_grid,
+    )
+
+    assert callback.best_buildings == 5
+    assert callback.best_sunlight_grid is not None
+    assert callback.best_sunlight_grid.dtype == np.float32
+    assert np.allclose(callback.best_sunlight_grid, 0.5)
+
+
+def test_episode_monitor_finalize_step_attaches_render_grid_for_new_best(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Deferred rollout path should forward the cached sunlight map for new bests."""
+    from envs.building_layout_env import BuildingLayoutEnv
+    from rl.env_wrappers import EpisodeMonitorEnv
+
+    env = EpisodeMonitorEnv(use_mock_simulation=True, deferred_simulation=True)
+    try:
+        obs, _ = env.reset(seed=123)
+        env.sync_curriculum_state(curriculum_target=5, best_buildings=5)
+        env.buildings = [
+            (20, 20, 0.0),
+            (60, 20, 0.0),
+            (100, 20, 0.0),
+            (20, 80, 0.0),
+            (60, 80, 0.0),
+            (100, 80, 0.0),
+        ]
+        env._episode_buildings = len(env.buildings)
+        env.sunlight_grid = np.full((env.site_height, env.site_width), 0.5, dtype=np.float32)
+
+        def fake_finalize_step(_self):
+            return obs, 1.0, True, False, {"valid_actions_remaining": 0}
+
+        monkeypatch.setattr(BuildingLayoutEnv, "finalize_step", fake_finalize_step)
+
+        _, _, terminated, _, info = env.finalize_step()
+
+        assert terminated
+        assert info["episode_complete"] is True
+        assert info["episode_buildings"] == 6
+        assert info["episode_sunlight_grid"].dtype == np.float16
+        assert np.allclose(info["episode_sunlight_grid"], 0.5)
+    finally:
+        env.close()
+
+
+def test_initial_scene_render_skips_training_sunlight_overlay_by_default(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    """Initial scene render should avoid blocking sunlight simulation by default."""
+    import envs.sunlight_wrapper as sunlight_wrapper_module
+    import rl.train as train_module
+    import utils.visualize as visualize_module
+
+    captured = {}
+
+    def fake_visualize_layout_with_quality(**kwargs) -> None:
+        captured.update(kwargs)
+        Path(kwargs["save_path"]).write_text("rendered", encoding="utf-8")
+
+    class FailingSimulator:
+        def __init__(self, *args, **kwargs):
+            raise AssertionError("SunlightSimulator should not be instantiated")
+
+    monkeypatch.setattr(train_module, "RENDER_TRAINING_SUNLIGHT", False)
+    monkeypatch.setattr(
+        visualize_module,
+        "visualize_layout_with_quality",
+        fake_visualize_layout_with_quality,
+    )
+    monkeypatch.setattr(sunlight_wrapper_module, "SunlightSimulator", FailingSimulator)
+
+    train_module._render_initial_scene(
+        layouts_dir=str(tmp_path),
+        scene_path='scenes/scene_mask_13/scene.yaml',
+        seed=42,
+    )
+
+    assert captured["sunlight_map"] is None
+    assert captured["scene_mask"] is not None
+    assert captured["scene_mask"].shape == (400, 400)
+    assert captured["site_width"] == 400
+    assert captured["site_height"] == 400
+    assert (tmp_path / "initial_scene.png").exists()
+
+
+def test_training_end_renders_final_best_layout(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    """Training end should emit a final best-layout artifact."""
+    from rl.train import TerminationCallback
+
+    callback = TerminationCallback(
+        save_dir=str(tmp_path / "models"),
+        layouts_dir=str(tmp_path / "layouts"),
+        output_dir=str(tmp_path / "results"),
+    )
+    callback.best_buildings = 9
+    callback.total_episodes = 123
+    callback.best_layout = [(20, 20), (80, 80)]
+    callback.model = type("DummyModel", (), {"save": lambda self, path: Path(path).write_text("model", encoding="utf-8")})()
+
+    rendered = {}
+
+    def fake_render(num_buildings, episode, artifact_stem=None, title=None):
+        rendered["num_buildings"] = num_buildings
+        rendered["episode"] = episode
+        rendered["artifact_stem"] = artifact_stem
+        rendered["title"] = title
+
+    monkeypatch.setattr(callback, "_render_best_layout", fake_render)
+
+    callback._on_training_end()
+
+    summary_path = tmp_path / "models" / "training_summary.json"
+    assert summary_path.exists()
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    assert summary["final_best_model_saved"] is True
+    assert rendered["num_buildings"] == 9
+    assert rendered["episode"] == 123
+    assert rendered["artifact_stem"] == "final_best_layout"
+    assert "FINAL BEST" in rendered["title"]
+
+
+def test_training_end_tolerates_final_save_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    """Training-end summary/rendering should survive a final checkpoint save failure."""
+    from rl.train import TerminationCallback
+
+    callback = TerminationCallback(
+        save_dir=str(tmp_path / "models"),
+        layouts_dir=str(tmp_path / "layouts"),
+        output_dir=str(tmp_path / "results"),
+    )
+    callback.best_buildings = 13
+    callback.total_episodes = 456
+    callback.best_layout = [(20, 20), (80, 80)]
+    callback.model = type(
+        "FailingModel",
+        (),
+        {"save": lambda self, path: (_ for _ in ()).throw(RuntimeError("save failed"))},
+    )()
+
+    rendered = {}
+
+    def fake_render(num_buildings, episode, artifact_stem=None, title=None):
+        rendered["num_buildings"] = num_buildings
+        rendered["episode"] = episode
+        rendered["artifact_stem"] = artifact_stem
+        rendered["title"] = title
+
+    monkeypatch.setattr(callback, "_render_best_layout", fake_render)
+
+    callback._on_training_end()
+
+    summary_path = tmp_path / "models" / "training_summary.json"
+    assert summary_path.exists()
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    assert summary["final_best_model_saved"] is False
+    assert rendered["num_buildings"] == 13
+    assert rendered["episode"] == 456
+    assert rendered["artifact_stem"] == "final_best_layout"
+    assert "FINAL BEST" in rendered["title"]
+
+
+def test_generate_final_layouts_ranks_top_k_by_quality_and_spatial_obs(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    """Final inference should honor spatial observations and rank top-k by quality."""
+    import sb3_contrib
+    from sb3_contrib.common import wrappers as sb3_wrappers
+    import envs.building_layout_env as building_layout_module
+    from utils.visualize import generate_final_layouts
+
+    episode_specs = [
+        {
+            "buildings": [(20, 20), (60, 20), (100, 20), (140, 20), (180, 20)],
+            "quality": 0.72,
+        },
+        {
+            "buildings": [(20, 20), (60, 20), (100, 20), (140, 20)],
+            "quality": 0.95,
+        },
+        {
+            "buildings": [(20, 20), (60, 20), (100, 20), (140, 20), (180, 20), (220, 20)],
+            "quality": 0.80,
+        },
+    ]
+    init_kwargs = []
+
+    class FakeEnv:
+        created = 0
+
+        def __init__(
+            self,
+            *,
+            use_mock_simulation,
+            max_buildings,
+            max_observation_dim,
+            policy_observation_mode,
+            remain_threshold,
+            render_mode,
+            scene_path,
+        ) -> None:
+            del use_mock_simulation, max_buildings, remain_threshold, render_mode, scene_path
+            self.spec = episode_specs[FakeEnv.created]
+            FakeEnv.created += 1
+            self.policy_observation_mode = policy_observation_mode
+            self.max_observation_dim = max_observation_dim
+            self.action_mask_1d = np.array([True], dtype=bool)
+            self.buildings = []
+            self.sunlight_grid = np.zeros((8, 8), dtype=np.float32)
+            self.unwrapped = self
+            init_kwargs.append(
+                {
+                    "policy_observation_mode": policy_observation_mode,
+                    "max_observation_dim": max_observation_dim,
+                }
+            )
+
+        def _make_obs(self):
+            spatial = np.zeros((4, 8, 8), dtype=np.float32)
+            if self.policy_observation_mode == "spatial":
+                return spatial
+            return {
+                "spatial": spatial,
+                "scalars": np.zeros(4, dtype=np.float32),
+            }
+
+        def reset(self, seed=None):
+            del seed
+            return self._make_obs(), {}
+
+        def get_action_mask(self):
+            return np.array([True], dtype=bool)
+
+        def step(self, action):
+            del action
+            self.buildings = list(self.spec["buildings"])
+            return self._make_obs(), 0.0, True, False, {}
+
+        def compute_layout_quality(self):
+            return self.spec["quality"], {
+                "sunlight_score": self.spec["quality"],
+                "distribution_score": 0.5,
+            }
+
+        def close(self) -> None:
+            return None
+
+    class FakeModel:
+        def predict(self, obs, deterministic=True, action_masks=None):
+            del obs, deterministic, action_masks
+            return 0, None
+
+    def fake_visualize_layout_with_quality(
+        *,
+        buildings,
+        quality_details,
+        sunlight_map,
+        obstacles,
+        scene_mask,
+        save_path,
+        title,
+        show,
+        site_width,
+        site_height,
+    ) -> None:
+        del (
+            buildings,
+            quality_details,
+            sunlight_map,
+            obstacles,
+            scene_mask,
+            title,
+            show,
+            site_width,
+            site_height,
+        )
+        Path(save_path).write_text("rendered", encoding="utf-8")
+
+    monkeypatch.setattr(
+        sb3_contrib.MaskablePPO,
+        "load",
+        staticmethod(lambda model_path, device="cpu": FakeModel()),
+    )
+    monkeypatch.setattr(sb3_wrappers, "ActionMasker", lambda env, fn: env)
+    monkeypatch.setattr(building_layout_module, "BuildingLayoutEnv", FakeEnv)
+    monkeypatch.setattr(
+        "utils.visualize.visualize_layout_with_quality",
+        fake_visualize_layout_with_quality,
+    )
+    monkeypatch.setattr(
+        "utils.visualize.annotate_result_validations",
+        lambda **kwargs: (list(kwargs["results"]), [], list(kwargs["results"])),
+    )
+    (tmp_path / "layout_03.png").write_text("stale", encoding="utf-8")
+
+    summary = generate_final_layouts(
+        model_path=str(tmp_path / "best_model.zip"),
+        output_dir=str(tmp_path),
+        n_layouts=3,
+        top_k=2,
+        use_mock=True,
+        seed=7,
+        scene_path=None,
+        policy_observation_mode="spatial",
+        max_observation_dim=123,
+        deterministic=False,
+    )
+
+    assert [entry["policy_observation_mode"] for entry in init_kwargs] == [
+        "spatial",
+        "spatial",
+        "spatial",
+    ]
+    assert [entry["max_observation_dim"] for entry in init_kwargs] == [123, 123, 123]
+    assert summary["policy_observation_mode"] == "spatial"
+    assert summary["best_quality"] == pytest.approx(0.95)
+    assert summary["best_num_buildings"] == 4
+    assert summary["best_layout_episode"] == 2
+    assert summary["best_layout"] == episode_specs[1]["buildings"]
+    assert summary["top_k"] == 2
+    assert summary["deterministic_policy"] is False
+    assert [entry["episode"] for entry in summary["top_results"]] == [2, 3]
+    assert summary["top_results"][0]["rank"] == 1
+    assert summary["top_results"][1]["rank"] == 2
+    assert summary["top_results"][0]["render_path"] == str(tmp_path / "layout_01.png")
+    assert summary["top_results"][1]["render_path"] == str(tmp_path / "layout_02.png")
+    assert len(summary["all_results"]) == 3
+    assert (tmp_path / "layout_01.png").exists()
+    assert (tmp_path / "layout_02.png").exists()
+    assert not (tmp_path / "layout_03.png").exists()
+    assert (tmp_path / "best_layout.png").exists()
+    assert (tmp_path / "final_inference_layout.png").exists()
+    assert summary["final_layout_path"] == str(tmp_path / "final_inference_layout.png")
+    assert summary["summary_path"] == str(tmp_path / "layouts_summary.json")
+
+
+def test_generate_final_layouts_infers_spatial_obs_from_legacy_model(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    """Legacy CNN checkpoints should force spatial final-inference observations."""
+    import sb3_contrib
+    from gymnasium import spaces
+    from sb3_contrib.common import wrappers as sb3_wrappers
+    import envs.building_layout_env as building_layout_module
+    from utils.visualize import generate_final_layouts
+
+    init_kwargs = []
+
+    class FakeEnv:
+        def __init__(
+            self,
+            *,
+            use_mock_simulation,
+            max_buildings,
+            max_observation_dim,
+            policy_observation_mode,
+            remain_threshold,
+            render_mode,
+            scene_path,
+        ) -> None:
+            del use_mock_simulation, max_buildings, remain_threshold, render_mode, scene_path
+            self.policy_observation_mode = policy_observation_mode
+            self.max_observation_dim = max_observation_dim
+            self.action_mask_1d = np.array([True], dtype=bool)
+            self.buildings = []
+            self.sunlight_grid = np.zeros((200, 200), dtype=np.float32)
+            self.unwrapped = self
+            init_kwargs.append(
+                {
+                    "policy_observation_mode": policy_observation_mode,
+                    "max_observation_dim": max_observation_dim,
+                }
+            )
+
+        def _make_obs(self):
+            spatial = np.zeros((4, 200, 200), dtype=np.float32)
+            if self.policy_observation_mode == "spatial":
+                return spatial
+            return {
+                "spatial": spatial,
+                "scalars": np.zeros(4, dtype=np.float32),
+            }
+
+        def reset(self, seed=None):
+            del seed
+            return self._make_obs(), {}
+
+        def get_action_mask(self):
+            return np.array([True], dtype=bool)
+
+        def step(self, action):
+            del action
+            self.buildings = [(20, 20)]
+            return self._make_obs(), 0.0, True, False, {}
+
+        def compute_layout_quality(self):
+            return 0.5, {
+                "sunlight_score": 0.5,
+                "distribution_score": 0.5,
+            }
+
+        def close(self) -> None:
+            return None
+
+    class FakeModel:
+        observation_space = spaces.Box(
+            low=0.0,
+            high=1.0,
+            shape=(4, 200, 200),
+            dtype=np.float32,
+        )
+
+        def predict(self, obs, deterministic=True, action_masks=None):
+            del deterministic, action_masks
+            assert isinstance(obs, np.ndarray)
+            return 0, None
+
+    def fake_visualize_layout_with_quality(
+        *,
+        buildings,
+        quality_details,
+        sunlight_map,
+        obstacles,
+        scene_mask,
+        save_path,
+        title,
+        show,
+        site_width,
+        site_height,
+    ) -> None:
+        del (
+            buildings,
+            quality_details,
+            sunlight_map,
+            obstacles,
+            scene_mask,
+            title,
+            show,
+            site_width,
+            site_height,
+        )
+        Path(save_path).write_text("rendered", encoding="utf-8")
+
+    monkeypatch.setattr(
+        sb3_contrib.MaskablePPO,
+        "load",
+        staticmethod(lambda model_path, device="cpu": FakeModel()),
+    )
+    monkeypatch.setattr(sb3_wrappers, "ActionMasker", lambda env, fn: env)
+    monkeypatch.setattr(building_layout_module, "BuildingLayoutEnv", FakeEnv)
+    monkeypatch.setattr(
+        "utils.visualize.visualize_layout_with_quality",
+        fake_visualize_layout_with_quality,
+    )
+    monkeypatch.setattr(
+        "utils.visualize.annotate_result_validations",
+        lambda **kwargs: (list(kwargs["results"]), [], list(kwargs["results"])),
+    )
+
+    summary = generate_final_layouts(
+        model_path=str(tmp_path / "legacy_best_model.zip"),
+        output_dir=str(tmp_path),
+        n_layouts=1,
+        use_mock=True,
+        seed=11,
+        scene_path=None,
+        policy_observation_mode="multi-input",
+        max_observation_dim=123,
+    )
+
+    assert init_kwargs == [
+        {
+            "policy_observation_mode": "spatial",
+            "max_observation_dim": 200,
+        }
+    ]
+    assert summary["policy_observation_mode"] == "spatial"
+    assert summary["max_observation_dim"] == 200
+
+
+def test_generate_final_layouts_rejects_boundary_violations_before_ranking(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    """Final layout export should filter rejected layouts before ranking and rendering."""
+    import sb3_contrib
+    from sb3_contrib.common import wrappers as sb3_wrappers
+    import envs.building_layout_env as building_layout_module
+    from utils.visualize import generate_final_layouts
+
+    episode_specs = [
+        {"buildings": [(10, 10)], "quality": 0.95},
+        {"buildings": [(60, 60)], "quality": 0.80},
+    ]
+    render_calls = []
+
+    class FakeScene:
+        site_width = 100
+        site_height = 100
+        obstacles = []
+
+        def has_boundary(self) -> bool:
+            return True
+
+        def has_cutouts(self) -> bool:
+            return False
+
+        def get_buildable_mask(self) -> np.ndarray:
+            return np.ones((100, 100), dtype=bool)
+
+    class FakeEnv:
+        created = 0
+
+        def __init__(
+            self,
+            *,
+            use_mock_simulation,
+            max_buildings,
+            max_observation_dim,
+            policy_observation_mode,
+            remain_threshold=0.001,
+            render_mode=None,
+            scene_path=None,
+        ) -> None:
+            del (
+                use_mock_simulation,
+                max_buildings,
+                max_observation_dim,
+                policy_observation_mode,
+                remain_threshold,
+                render_mode,
+                scene_path,
+            )
+            self.spec = None
+            if FakeEnv.created < len(episode_specs):
+                self.spec = episode_specs[FakeEnv.created]
+                FakeEnv.created += 1
+            self.site_width = 100
+            self.site_height = 100
+            self.scene = FakeScene()
+            self.action_mask_1d = np.array([True], dtype=bool)
+            self.buildings = []
+            self.sunlight_grid = np.zeros((8, 8), dtype=np.float32)
+            self.unwrapped = self
+
+        def reset(self, seed=None):
+            del seed
+            return np.zeros((4, 8, 8), dtype=np.float32), {}
+
+        def get_action_mask(self):
+            return np.array([True], dtype=bool)
+
+        def step(self, action):
+            del action
+            assert self.spec is not None
+            self.buildings = list(self.spec["buildings"])
+            return np.zeros((4, 8, 8), dtype=np.float32), 0.0, True, False, {}
+
+        def compute_layout_quality(self):
+            assert self.spec is not None
+            return self.spec["quality"], {
+                "sunlight_score": self.spec["quality"],
+                "distribution_score": 0.5,
+            }
+
+        def _get_rotated_corners(self, x, y, rotation_deg):
+            del rotation_deg
+            return np.array(
+                [[x - 1, y - 1], [x + 1, y - 1], [x + 1, y + 1], [x - 1, y + 1]],
+                dtype=np.float32,
+            )
+
+        def _compute_aabb(self, corners):
+            return (
+                float(np.min(corners[:, 0])),
+                float(np.max(corners[:, 0])),
+                float(np.min(corners[:, 1])),
+                float(np.max(corners[:, 1])),
+            )
+
+        def _footprint_within_scene_mask(self, corners):
+            center_x, center_y = np.mean(corners, axis=0)
+            return not (center_x < 20 and center_y < 20)
+
+        def _check_placement_validity(self, x, y, rotation_deg):
+            del rotation_deg
+            if x < 20 and y < 20:
+                return False, "scene_mask_violation"
+            return True, None
+
+        def close(self) -> None:
+            return None
+
+    class FakeModel:
+        def predict(self, obs, deterministic=True, action_masks=None):
+            del obs, deterministic, action_masks
+            return 0, None
+
+    def fake_visualize_layout_with_quality(
+        *,
+        buildings,
+        quality_details,
+        sunlight_map,
+        obstacles,
+        scene_mask,
+        save_path,
+        title,
+        show,
+        site_width,
+        site_height,
+    ) -> None:
+        del quality_details, sunlight_map, obstacles, title, show, site_width, site_height
+        render_calls.append(
+            {
+                "buildings": list(buildings),
+                "scene_mask": scene_mask,
+                "save_path": save_path,
+            }
+        )
+        Path(save_path).write_text("rendered", encoding="utf-8")
+
+    monkeypatch.setattr(
+        sb3_contrib.MaskablePPO,
+        "load",
+        staticmethod(lambda model_path, device="cpu": FakeModel()),
+    )
+    monkeypatch.setattr(sb3_wrappers, "ActionMasker", lambda env, fn: env)
+    monkeypatch.setattr(building_layout_module, "BuildingLayoutEnv", FakeEnv)
+    monkeypatch.setattr("utils.visualize.load_scene", lambda scene_path: FakeScene())
+    monkeypatch.setattr(
+        "utils.visualize.visualize_layout_with_quality",
+        fake_visualize_layout_with_quality,
+    )
+
+    summary = generate_final_layouts(
+        model_path=str(tmp_path / "best_model.zip"),
+        output_dir=str(tmp_path),
+        n_layouts=2,
+        top_k=2,
+        use_mock=True,
+        seed=21,
+        scene_path="fake_scene.yaml",
+        policy_observation_mode="spatial",
+        max_observation_dim=8,
+        deterministic=False,
+    )
+
+    assert summary["best_layout_episode"] == 2
+    assert summary["valid_candidate_layouts"] == 1
+    assert summary["rejected_candidate_layouts"] == 1
+    assert [entry["episode"] for entry in summary["top_results"]] == [2]
+    assert [entry["episode"] for entry in summary["valid_results"]] == [2]
+    assert [entry["episode"] for entry in summary["rejected_results"]] == [1]
+    assert summary["rejected_results"][0]["boundary_clearance_reason"] == "scene_mask_violation"
+    assert render_calls
+    assert all(call["scene_mask"] is not None for call in render_calls)
+
+
+def test_generate_final_layouts_infers_multi_input_obs_from_dict_model(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    """Multi-input checkpoints should force Dict final-inference observations."""
+    import sb3_contrib
+    from gymnasium import spaces
+    from sb3_contrib.common import wrappers as sb3_wrappers
+    import envs.building_layout_env as building_layout_module
+    from utils.visualize import generate_final_layouts
+
+    init_kwargs = []
+
+    class FakeEnv:
+        def __init__(
+            self,
+            *,
+            use_mock_simulation,
+            max_buildings,
+            max_observation_dim,
+            policy_observation_mode,
+            remain_threshold,
+            render_mode,
+            scene_path,
+        ) -> None:
+            del use_mock_simulation, max_buildings, remain_threshold, render_mode, scene_path
+            self.policy_observation_mode = policy_observation_mode
+            self.max_observation_dim = max_observation_dim
+            self.action_mask_1d = np.array([True], dtype=bool)
+            self.buildings = []
+            self.sunlight_grid = np.zeros((200, 200), dtype=np.float32)
+            self.unwrapped = self
+            init_kwargs.append(
+                {
+                    "policy_observation_mode": policy_observation_mode,
+                    "max_observation_dim": max_observation_dim,
+                }
+            )
+
+        def _make_obs(self):
+            spatial = np.zeros((4, 200, 200), dtype=np.float32)
+            if self.policy_observation_mode == "spatial":
+                return spatial
+            return {
+                "spatial": spatial,
+                "scalars": np.zeros(4, dtype=np.float32),
+            }
+
+        def reset(self, seed=None):
+            del seed
+            return self._make_obs(), {}
+
+        def get_action_mask(self):
+            return np.array([True], dtype=bool)
+
+        def step(self, action):
+            del action
+            self.buildings = [(20, 20), (60, 20)]
+            return self._make_obs(), 0.0, True, False, {}
+
+        def compute_layout_quality(self):
+            return 0.6, {
+                "sunlight_score": 0.6,
+                "distribution_score": 0.5,
+            }
+
+        def close(self) -> None:
+            return None
+
+    class FakeModel:
+        observation_space = spaces.Dict(
+            {
+                "spatial": spaces.Box(
+                    low=0.0,
+                    high=1.0,
+                    shape=(4, 200, 200),
+                    dtype=np.float32,
+                ),
+                "scalars": spaces.Box(
+                    low=-1.0,
+                    high=1.0,
+                    shape=(4,),
+                    dtype=np.float32,
+                ),
+            }
+        )
+
+        def predict(self, obs, deterministic=True, action_masks=None):
+            del deterministic, action_masks
+            assert isinstance(obs, dict)
+            assert "spatial" in obs
+            assert "scalars" in obs
+            return 0, None
+
+    def fake_visualize_layout_with_quality(
+        *,
+        buildings,
+        quality_details,
+        sunlight_map,
+        obstacles,
+        scene_mask,
+        save_path,
+        title,
+        show,
+        site_width,
+        site_height,
+    ) -> None:
+        del (
+            buildings,
+            quality_details,
+            sunlight_map,
+            obstacles,
+            scene_mask,
+            title,
+            show,
+            site_width,
+            site_height,
+        )
+        Path(save_path).write_text("rendered", encoding="utf-8")
+
+    monkeypatch.setattr(
+        sb3_contrib.MaskablePPO,
+        "load",
+        staticmethod(lambda model_path, device="cpu": FakeModel()),
+    )
+    monkeypatch.setattr(sb3_wrappers, "ActionMasker", lambda env, fn: env)
+    monkeypatch.setattr(building_layout_module, "BuildingLayoutEnv", FakeEnv)
+    monkeypatch.setattr(
+        "utils.visualize.visualize_layout_with_quality",
+        fake_visualize_layout_with_quality,
+    )
+    monkeypatch.setattr(
+        "utils.visualize.annotate_result_validations",
+        lambda **kwargs: (list(kwargs["results"]), [], list(kwargs["results"])),
+    )
+
+    summary = generate_final_layouts(
+        model_path=str(tmp_path / "multi_input_best_model.zip"),
+        output_dir=str(tmp_path),
+        n_layouts=1,
+        use_mock=True,
+        seed=12,
+        scene_path=None,
+        policy_observation_mode="spatial",
+        max_observation_dim=123,
+    )
+
+    assert init_kwargs == [
+        {
+            "policy_observation_mode": "multi-input",
+            "max_observation_dim": 200,
+        }
+    ]
+    assert summary["policy_observation_mode"] == "multi-input"
+    assert summary["max_observation_dim"] == 200
+
+
+def test_generate_final_layouts_uses_guarded_action_mask_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    """Final inference should use get_action_mask() so fallback masks reach predict()."""
+    import sb3_contrib
+    from gymnasium import spaces
+    from sb3_contrib.common import wrappers as sb3_wrappers
+    import envs.building_layout_env as building_layout_module
+    from utils.visualize import generate_final_layouts
+
+    mask_calls = {"count": 0}
+
+    class FakeEnv:
+        def __init__(
+            self,
+            *,
+            use_mock_simulation,
+            max_buildings,
+            max_observation_dim,
+            policy_observation_mode,
+            remain_threshold,
+            render_mode,
+            scene_path,
+        ) -> None:
+            del (
+                use_mock_simulation,
+                max_buildings,
+                max_observation_dim,
+                policy_observation_mode,
+                remain_threshold,
+                render_mode,
+                scene_path,
+            )
+            self.action_mask_1d = np.zeros(3, dtype=bool)
+            self.buildings = []
+            self.sunlight_grid = np.zeros((8, 8), dtype=np.float32)
+            self.unwrapped = self
+
+        def reset(self, seed=None):
+            del seed
+            return np.zeros((4, 8, 8), dtype=np.float32), {}
+
+        def get_action_mask(self):
+            mask_calls["count"] += 1
+            return np.array([False, True, False], dtype=bool)
+
+        def step(self, action):
+            assert action == 1
+            self.buildings = [(20, 20)]
+            return np.zeros((4, 8, 8), dtype=np.float32), 0.0, True, False, {}
+
+        def compute_layout_quality(self):
+            return 0.7, {
+                "sunlight_score": 0.7,
+                "distribution_score": 0.5,
+            }
+
+        def close(self) -> None:
+            return None
+
+    class FakeModel:
+        observation_space = spaces.Box(
+            low=0.0,
+            high=1.0,
+            shape=(4, 8, 8),
+            dtype=np.float32,
+        )
+
+        def predict(self, obs, deterministic=True, action_masks=None):
+            del obs, deterministic
+            assert np.array_equal(action_masks, np.array([False, True, False], dtype=bool))
+            return 1, None
+
+    def fake_visualize_layout_with_quality(
+        *,
+        buildings,
+        quality_details,
+        sunlight_map,
+        obstacles,
+        scene_mask,
+        save_path,
+        title,
+        show,
+        site_width,
+        site_height,
+    ) -> None:
+        del (
+            buildings,
+            quality_details,
+            sunlight_map,
+            obstacles,
+            scene_mask,
+            title,
+            show,
+            site_width,
+            site_height,
+        )
+        Path(save_path).write_text("rendered", encoding="utf-8")
+
+    monkeypatch.setattr(
+        sb3_contrib.MaskablePPO,
+        "load",
+        staticmethod(lambda model_path, device="cpu": FakeModel()),
+    )
+    monkeypatch.setattr(sb3_wrappers, "ActionMasker", lambda env, fn: env)
+    monkeypatch.setattr(building_layout_module, "BuildingLayoutEnv", FakeEnv)
+    monkeypatch.setattr(
+        "utils.visualize.visualize_layout_with_quality",
+        fake_visualize_layout_with_quality,
+    )
+    monkeypatch.setattr(
+        "utils.visualize.annotate_result_validations",
+        lambda **kwargs: (list(kwargs["results"]), [], list(kwargs["results"])),
+    )
+
+    summary = generate_final_layouts(
+        model_path=str(tmp_path / "legacy_best_model.zip"),
+        output_dir=str(tmp_path),
+        n_layouts=1,
+        use_mock=True,
+        seed=13,
+        scene_path=None,
+        policy_observation_mode="spatial",
+        max_observation_dim=8,
+    )
+
+    assert mask_calls["count"] >= 1
+    assert summary["best_num_buildings"] == 1
+
+
+def test_attach_final_inference_summary_persists_final_layout_metadata() -> None:
+    """Training summary should expose the selected post-training inference result."""
+    from rl.train import attach_final_inference_summary
+
+    training_summary = {
+        "best_buildings": 13,
+        "total_episodes": 2000,
+    }
+    layout_summary = {
+        "best_layout": [(20, 20), (60, 20)],
+        "best_quality": 0.88,
+        "best_num_buildings": 2,
+        "best_layout_episode": 4,
+        "final_layout_path": "results/layouts/final_inference_layout.png",
+        "summary_path": "results/layouts/layouts_summary.json",
+        "policy_observation_mode": "spatial",
+        "top_k": 10,
+        "ranking_metric": "quality_desc_then_num_buildings_desc",
+        "deterministic_policy": False,
+    }
+
+    merged = attach_final_inference_summary(
+        training_summary,
+        requested_episodes=10,
+        requested_top_k=10,
+        generated=True,
+        layout_summary=layout_summary,
+        reason="completed",
+    )
+
+    assert merged["final_inference_requested_episodes"] == 10
+    assert merged["final_inference_requested_top_k"] == 10
+    assert merged["final_inference_generated"] is True
+    assert merged["final_inference_best_num_buildings"] == 2
+    assert merged["final_inference_best_layout_episode"] == 4
+    assert merged["final_inference_best_quality"] == 0.88
+    assert merged["final_inference_best_layout"] == [(20, 20), (60, 20)]
+    assert merged["final_inference_layout_path"] == "results/layouts/final_inference_layout.png"
+    assert merged["final_inference_summary_path"] == "results/layouts/layouts_summary.json"
+    assert merged["final_inference_policy_observation_mode"] == "spatial"
+    assert merged["final_inference_top_k"] == 10
+    assert merged["final_inference_ranking_metric"] == "quality_desc_then_num_buildings_desc"
+    assert merged["final_inference_deterministic_policy"] is False
+    assert merged["final_inference_reason"] == "completed"
+
+
+def test_maskable_categorical_simplex_patch_clears_stale_probs_cache() -> None:
+    """Compatibility patch should clear stale cached probs before reinitialization."""
+    import torch
+    from sb3_contrib.common.maskable.distributions import MaskableCategorical
+    from utils.sb3_compat import (
+        ensure_maskable_categorical_simplex_patch,
+        is_maskable_categorical_simplex_patch_applied,
+    )
+
+    ensure_maskable_categorical_simplex_patch()
+    assert is_maskable_categorical_simplex_patch_applied()
+
+    logits = torch.randn(2, 5, dtype=torch.float32)
+    masks = torch.tensor(
+        [
+            [True, False, True, True, False],
+            [True, True, False, True, False],
+        ],
+        dtype=torch.bool,
+    )
+
+    dist = MaskableCategorical(logits=logits)
+    dist.probs = torch.full((2, 5), 0.5, dtype=torch.float32)
+    dist.apply_masking(masks)
+
+    probs = dist.probs
+    row_sums = probs.sum(dim=1)
+    assert torch.isfinite(probs).all()
+    assert torch.allclose(row_sums, torch.ones_like(row_sums), atol=1e-6)
 
 
 def test_batched_vec_env_seed_queues_reset_seeds() -> None:
@@ -1358,5 +2811,3 @@ print("  2. python scripts/train_ppo.py --timesteps 100000")
 print("=" * 60)
 
 env.close()
-
-

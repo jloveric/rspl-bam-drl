@@ -1,0 +1,16 @@
+# Mask Scene 20: Centered square 350x350
+
+name: "mask_scene_20"
+description: "Centered 350x350 square mask inside the 400x400 base map"
+
+site:
+  width: 400
+  height: 400
+
+boundary:
+  - [25, 25]
+  - [375, 25]
+  - [375, 375]
+  - [25, 375]
+
+obstacles: []

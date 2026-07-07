@@ -1,4 +1,4 @@
-# Building Layout RL - Phase 1 Dependencies
+# Building Layout RL dependencies
 # ==========================================
 
 # Core RL Framework

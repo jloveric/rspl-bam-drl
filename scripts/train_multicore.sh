@@ -35,15 +35,31 @@ cd "$PROJECT_ROOT"
 # - GPUs 1-7: Workers (7 GPUs × N envs each = parallel simulation)
 # 
 # With 8 GPUs:
-# - 7 worker GPUs × 20 envs each = 140 parallel GPU simulations
+# - Throughput profile: 7 worker GPUs × 20 envs each = 140 parallel simulations
+# - Sample-efficient small-site profile: 7 worker GPUs × 6 envs each = 42 parallel simulations
 # - Each simulation runs at GPU speed (~1 sec/step vs 58 sec on CPU)
-# - H100 (80GB) can easily handle 20+ workers per GPU (~1.5GB each)
 # ============================================================================
 
-N_ENVS=140                  # Total environments (20 per GPU × 7 GPUs)
-N_STEPS=32                  # Steps per rollout
+ROLLOUT_PROFILE="throughput"
+AUTO_SMALL_SITE_MAX_DIM=200
+LOCAL_DEFAULT_N_ENVS=18
+LOCAL_DEFAULT_N_STEPS=32
+LOCAL_DEFAULT_BATCH_SIZE=256
+SAMPLE_EFFICIENT_N_ENVS=42
+SAMPLE_EFFICIENT_N_STEPS=48
+SAMPLE_EFFICIENT_BATCH_SIZE=1008
+SAMPLE_EFFICIENT_CURRICULUM_THRESHOLD=0.7
+SAMPLE_EFFICIENT_EARLY_CURRICULUM_THRESHOLD=0.7
+SAMPLE_EFFICIENT_RELIABILITY_WINDOW=50
+SAMPLE_EFFICIENT_EARLY_RELIABILITY_WINDOW=50
+THROUGHPUT_N_ENVS=140
+THROUGHPUT_N_STEPS=32
+THROUGHPUT_BATCH_SIZE=2240
+
+N_ENVS=$THROUGHPUT_N_ENVS    # Total environments (20 per GPU × 7 GPUs)
+N_STEPS=$THROUGHPUT_N_STEPS  # Steps per rollout
 N_STEPS_MIN=0               # Disabled rollout floor (pre-timing-optimization behavior)
-BATCH_SIZE=2240             # 50% of buffer (140 * 32 / 2)
+BATCH_SIZE=$THROUGHPUT_BATCH_SIZE
 LR=0.0003                   # Learning rate
 ENT_COEF=0.02               # Entropy coefficient (higher for exploration)
 GAE_LAMBDA=0.95             # GAE lambda
@@ -51,19 +67,28 @@ N_EPOCHS=4                  # PPO epochs per update
 SEED=42
 WORKER_GPUS="1,2,3,4,5,6,7" # GPUs for workers (GPU 0 = learner)
 SINGLE_GPU=false            # Distributed mode
+EFFECTIVE_ROLLOUT_PROFILE="$ROLLOUT_PROFILE"
+ROLLOUT_PROFILE_REASON="explicit throughput defaults"
+N_ENVS_EXPLICIT=false
+N_STEPS_EXPLICIT=false
+BATCH_SIZE_EXPLICIT=false
+CURRICULUM_THRESHOLD_EXPLICIT=false
+EARLY_CURRICULUM_THRESHOLD_EXPLICIT=false
+RELIABILITY_WINDOW_EXPLICIT=false
+EARLY_RELIABILITY_WINDOW_EXPLICIT=false
 
 SHADOW_PROJECTION=true
 
-# Curriculum learning parameters (restored legacy controller)
-CURRICULUM_THRESHOLD=0.8    # Success rate to advance curriculum
-EARLY_CURRICULUM_THRESHOLD=0.8
-# NOTE: TERMINATION_THRESHOLD controls when Phase 1 ends. 0.95 = 95% of last
+# Curriculum learning parameters (restored historical train_multicore controller)
+CURRICULUM_THRESHOLD=0.7    # Success rate to advance curriculum
+EARLY_CURRICULUM_THRESHOLD=0.7
+# NOTE: TERMINATION_THRESHOLD controls when training ends. 0.95 = 95% of last
 # RELIABILITY_WINDOW episodes must achieve the current best building count or
 # higher. This
 # is still a strict frontier-consolidation criterion.
 TERMINATION_THRESHOLD=0.95
-RELIABILITY_WINDOW=100
-EARLY_RELIABILITY_WINDOW=100
+RELIABILITY_WINDOW=50
+EARLY_RELIABILITY_WINDOW=50
 EARLY_CURRICULUM_STEP=1
 FAST_START_TARGET_MAX=0
 NEAR_FRONTIER_GAP=0
@@ -75,7 +100,7 @@ HELPER_ACTIVATION_TARGET=1
 # Curriculum stagnation parameters (handles physical limits)
 # When curriculum target is at physical limit, success rate drops to ~0%
 # These parameters detect when to roll back curriculum (NOT terminate)
-# Phase 1 training only ends when reliability is achieved OR manual stop (Ctrl+C)
+# Training only ends when reliability is achieved OR manual stop (Ctrl+C)
 STAGNATION_THRESHOLD=1000   # Episodes with <5% success before curriculum rollback
 STAGNATION_GRACE=200        # Grace period after curriculum advance
 FRONTIER_EXTRA_EPISODES=0
@@ -100,17 +125,15 @@ EARLY_GUIDED_EPISODE_BUDGET=4
 EARLY_SIMILARITY_PLACEMENT_BUDGET=12
 EARLY_GUIDANCE_DECAY_FLOOR=0.25
 MAX_OBSERVATION_DIM=200
+POLICY_STACK="legacy-cnn"
 FEATURE_EXTRACTOR="auto"
 FEATURE_DIM=0
 POLICY_HIDDEN_DIM=0
-PHASE1_EFFICIENCY_BONUS_SCALE=1.0
-PHASE1_PROGRESSIVE_BONUS_SCALE=1.0
-PHASE1_TERMINAL_REWARD_SCALE=1.0
+EFFICIENCY_BONUS_SCALE=1.0
+PROGRESSIVE_BONUS_SCALE=1.0
+TERMINAL_REWARD_SCALE=1.0
 
-# Phase control
-PHASE2=false
 MAX_BUILDINGS=""
-LOAD_MODEL=""
 
 # Scene configuration
 # Scene file path (e.g., "scenes/scene0_empty_200/scene.yaml")
@@ -122,10 +145,12 @@ while [[ $# -gt 0 ]]; do
     case $1 in
         --n-envs)
             N_ENVS="$2"
+            N_ENVS_EXPLICIT=true
             shift 2
             ;;
         --n-steps)
             N_STEPS="$2"
+            N_STEPS_EXPLICIT=true
             shift 2
             ;;
         --n-steps-min)
@@ -134,6 +159,11 @@ while [[ $# -gt 0 ]]; do
             ;;
         --batch-size)
             BATCH_SIZE="$2"
+            BATCH_SIZE_EXPLICIT=true
+            shift 2
+            ;;
+        --rollout-profile)
+            ROLLOUT_PROFILE="$2"
             shift 2
             ;;
         --lr)
@@ -166,10 +196,12 @@ while [[ $# -gt 0 ]]; do
             ;;
         --curriculum-threshold)
             CURRICULUM_THRESHOLD="$2"
+            CURRICULUM_THRESHOLD_EXPLICIT=true
             shift 2
             ;;
         --early-curriculum-threshold)
             EARLY_CURRICULUM_THRESHOLD="$2"
+            EARLY_CURRICULUM_THRESHOLD_EXPLICIT=true
             shift 2
             ;;
         --termination-threshold)
@@ -178,10 +210,12 @@ while [[ $# -gt 0 ]]; do
             ;;
         --reliability-window)
             RELIABILITY_WINDOW="$2"
+            RELIABILITY_WINDOW_EXPLICIT=true
             shift 2
             ;;
         --early-reliability-window)
             EARLY_RELIABILITY_WINDOW="$2"
+            EARLY_RELIABILITY_WINDOW_EXPLICIT=true
             shift 2
             ;;
         --early-curriculum-step)
@@ -304,28 +338,20 @@ while [[ $# -gt 0 ]]; do
             EARLY_REFERENCE_SIMILARITY_BONUS="$2"
             shift 2
             ;;
-        --phase1-efficiency-bonus-scale)
-            PHASE1_EFFICIENCY_BONUS_SCALE="$2"
+        --efficiency-bonus-scale)
+            EFFICIENCY_BONUS_SCALE="$2"
             shift 2
             ;;
-        --phase1-progressive-bonus-scale)
-            PHASE1_PROGRESSIVE_BONUS_SCALE="$2"
+        --progressive-bonus-scale)
+            PROGRESSIVE_BONUS_SCALE="$2"
             shift 2
             ;;
-        --phase1-terminal-reward-scale)
-            PHASE1_TERMINAL_REWARD_SCALE="$2"
+        --terminal-reward-scale)
+            TERMINAL_REWARD_SCALE="$2"
             shift 2
-            ;;
-        --phase2)
-            PHASE2=true
-            shift
             ;;
         --max-buildings)
             MAX_BUILDINGS="$2"
-            shift 2
-            ;;
-        --load-model)
-            LOAD_MODEL="$2"
             shift 2
             ;;
         --scene)
@@ -334,6 +360,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --max-observation-dim)
             MAX_OBSERVATION_DIM="$2"
+            shift 2
+            ;;
+        --policy-stack)
+            POLICY_STACK="$2"
             shift 2
             ;;
         --feature-extractor)
@@ -365,10 +395,13 @@ while [[ $# -gt 0 ]]; do
             echo "  - Hindsight bonus for remaining valid spots at termination"
             echo ""
             echo "Options:"
-            echo "  --n-envs N         Parallel environments (default: 140)"
-            echo "  --n-steps N        Steps per worker per rollout (default: 32)"
+            echo "  --rollout-profile NAME  Rollout preset: auto, local-default, sample-efficient, throughput"
+            echo "                         auto picks 42x48 for 200x200 scenes, 18x32 for large single-GPU runs,"
+            echo "                         and 140x32 for large distributed runs"
+            echo "  --n-envs N         Parallel environments (default depends on rollout profile)"
+            echo "  --n-steps N        Steps per worker per rollout (default depends on rollout profile)"
             echo "  --n-steps-min N    Minimum rollout floor (default: 0)"
-            echo "  --batch-size N     Batch size (default: 2240)"
+            echo "  --batch-size N     Batch size (default: half of rollout buffer)"
             echo "  --lr N             Learning rate (default: 0.0003)"
             echo "  --ent-coef N       Base entropy coefficient (default: 0.02)"
             echo "  --gae-lambda N     GAE lambda (default: 0.95)"
@@ -377,11 +410,11 @@ while [[ $# -gt 0 ]]; do
             echo "  --seed N           Random seed (default: 42)"
             echo "  --worker-gpus IDs  Worker GPU IDs, comma-separated (default: 1,2,3,4,5,6,7)"
             echo "  --single-gpu       Use single GPU mode (GPU 0 only)"
-            echo "  --curriculum-threshold N  Success rate to advance (default: 0.8)"
-            echo "  --early-curriculum-threshold N  Legacy compatibility option (default: 0.8)"
+            echo "  --curriculum-threshold N  Success rate to advance (auto/default: 0.7)"
+            echo "  --early-curriculum-threshold N  Auto matches the resolved controller profile"
             echo "  --termination-threshold N Success rate to stop (default: 0.95)"
-            echo "  --reliability-window N    Episodes window (default: 100)"
-            echo "  --early-reliability-window N  Legacy compatibility option (default: 100)"
+            echo "  --reliability-window N    Episodes window (auto/default: 50)"
+            echo "  --early-reliability-window N  Auto matches the resolved controller profile"
             echo "  --early-curriculum-step N  Targets climbed per early graduation (default: 1)"
             echo "  --fast-start-target-max N  Legacy compatibility option (default: 0)"
             echo "  --near-frontier-gap N  Gap to best that switches to conservative mode (default: 0)"
@@ -412,18 +445,16 @@ while [[ $# -gt 0 ]]; do
             echo "  --early-guidance-decay-floor N  Fraction of the early hint retained after the annealing budget is exhausted (default: 0.25)"
             echo "  --reference-similarity-bonus N  Max similarity bonus for matching reference (default: 0.5)"
             echo "  --early-reference-similarity-bonus N  Early max similarity bonus for matching reference (default: 0.75)"
-            echo "  --phase1-efficiency-bonus-scale N  Base Phase 1 efficiency bonus scale (default: 1.0)"
-            echo "  --phase1-progressive-bonus-scale N  Base Phase 1 progressive bonus scale (default: 1.0)"
-            echo "  --phase1-terminal-reward-scale N  Base Phase 1 terminal count reward scale (default: 1.0)"
-            echo "  --phase2           Run Phase 2 (layout optimization)"
-            echo "  --max-buildings N  Max buildings for Phase 2"
-            echo "  --load-model PATH  Path to model to load"
+            echo "  --efficiency-bonus-scale N  Base efficiency bonus scale (default: 1.0)"
+            echo "  --progressive-bonus-scale N  Base progressive bonus scale (default: 1.0)"
+            echo "  --terminal-reward-scale N  Base terminal count reward scale (default: 1.0)"
+            echo "  --max-buildings N  Optional building-count cap for training/evaluation"
             echo "  --scene PATH       Scene YAML file (e.g., scenes/scene0_empty_200/scene.yaml)"
             echo "                     Default: scenes/scene1_large/scene.yaml"
             echo "  --max-observation-dim N  Cap the policy observation grid's longest edge"
             echo "                     Larger scenes are downsampled for the CNN (default: 200)"
             echo "  --feature-extractor NAME  Policy feature extractor: auto, CustomCNN, LightweightCNN, DeepCNN"
-            echo "                     Auto keeps legacy loads compatible and slims fresh large-scene runs"
+            echo "                     Auto slims fresh large-scene runs"
             echo "  --feature-dim N    Feature extractor output width (0 = auto)"
             echo "  --policy-hidden-dim N  Hidden size for policy/value MLP heads (0 = auto/legacy)"
             echo "  --no-shadow-projection  Disable shadow projection (use ray-tracing)"
@@ -442,12 +473,6 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-# Validate Phase 2
-if [ "$PHASE2" = true ] && [ -z "$MAX_BUILDINGS" ]; then
-    echo "Error: --phase2 requires --max-buildings"
-    exit 1
-fi
-
 # Activate virtual environment (in parent directory)
 if [ -f "../venv/bin/activate" ]; then
     source ../venv/bin/activate
@@ -456,6 +481,159 @@ elif [ -f "venv/bin/activate" ]; then
     source venv/bin/activate
     echo "Activated virtual environment"
 fi
+
+PYTHON_BIN="$(command -v python)"
+if [ -z "$PYTHON_BIN" ]; then
+    echo "Could not locate python in PATH" >&2
+    exit 1
+fi
+
+resolve_scene_max_dim() {
+    if [ -z "$SCENE" ]; then
+        echo "Auto rollout profile requires a non-empty --scene path" >&2
+        return 1
+    fi
+
+    "$PYTHON_BIN" - "$SCENE" <<'PY'
+from utils.scene_loader import load_scene
+import sys
+
+scene = load_scene(sys.argv[1])
+print(max(int(scene.site_width), int(scene.site_height)))
+PY
+}
+
+visible_cuda_device_count() {
+    "$PYTHON_BIN" - <<'PY'
+import torch
+
+print(int(torch.cuda.device_count()))
+PY
+}
+
+apply_rollout_profile() {
+    local selected_profile="$ROLLOUT_PROFILE"
+    local scene_max_dim="unknown"
+    local visible_cuda_devices="0"
+
+    if [ "$selected_profile" = "auto" ]; then
+        if scene_max_dim=$(resolve_scene_max_dim); then
+            if [ "$scene_max_dim" -le "$AUTO_SMALL_SITE_MAX_DIM" ]; then
+                selected_profile="sample-efficient"
+                ROLLOUT_PROFILE_REASON="auto-selected small-site profile for ${scene_max_dim}m site"
+            elif [ "$SINGLE_GPU" = true ] || [ -z "$WORKER_GPUS" ]; then
+                selected_profile="local-default"
+                ROLLOUT_PROFILE_REASON="auto-selected local-default profile for ${scene_max_dim}m site"
+            else
+                visible_cuda_devices=$(visible_cuda_device_count)
+                if [ "$visible_cuda_devices" -gt 1 ]; then
+                    selected_profile="throughput"
+                    ROLLOUT_PROFILE_REASON="auto-selected large-site profile for ${scene_max_dim}m site"
+                else
+                    selected_profile="local-default"
+                    ROLLOUT_PROFILE_REASON="auto-selected local-default profile because only ${visible_cuda_devices} CUDA device is visible"
+                fi
+            fi
+        else
+            echo "Failed to auto-select rollout profile. Use a valid --scene path or set --rollout-profile explicitly." >&2
+            exit 1
+        fi
+    else
+        ROLLOUT_PROFILE_REASON="requested profile ${selected_profile}"
+    fi
+
+    case "$selected_profile" in
+        local-default)
+            if [ "$N_ENVS_EXPLICIT" = false ]; then
+                N_ENVS=$LOCAL_DEFAULT_N_ENVS
+            fi
+            if [ "$N_STEPS_EXPLICIT" = false ]; then
+                N_STEPS=$LOCAL_DEFAULT_N_STEPS
+            fi
+            if [ "$BATCH_SIZE_EXPLICIT" = false ]; then
+                if [ "$N_ENVS_EXPLICIT" = true ] || [ "$N_STEPS_EXPLICIT" = true ]; then
+                    BATCH_SIZE=$((N_ENVS * N_STEPS / 2))
+                else
+                    BATCH_SIZE=$LOCAL_DEFAULT_BATCH_SIZE
+                fi
+            fi
+            if [ "$CURRICULUM_THRESHOLD_EXPLICIT" = false ]; then
+                CURRICULUM_THRESHOLD=0.7
+            fi
+            if [ "$EARLY_CURRICULUM_THRESHOLD_EXPLICIT" = false ]; then
+                EARLY_CURRICULUM_THRESHOLD=0.7
+            fi
+            if [ "$RELIABILITY_WINDOW_EXPLICIT" = false ]; then
+                RELIABILITY_WINDOW=50
+            fi
+            if [ "$EARLY_RELIABILITY_WINDOW_EXPLICIT" = false ]; then
+                EARLY_RELIABILITY_WINDOW=50
+            fi
+            ;;
+        sample-efficient)
+            if [ "$N_ENVS_EXPLICIT" = false ]; then
+                N_ENVS=$SAMPLE_EFFICIENT_N_ENVS
+            fi
+            if [ "$N_STEPS_EXPLICIT" = false ]; then
+                N_STEPS=$SAMPLE_EFFICIENT_N_STEPS
+            fi
+            if [ "$BATCH_SIZE_EXPLICIT" = false ]; then
+                if [ "$N_ENVS_EXPLICIT" = true ] || [ "$N_STEPS_EXPLICIT" = true ]; then
+                    BATCH_SIZE=$((N_ENVS * N_STEPS / 2))
+                else
+                    BATCH_SIZE=$SAMPLE_EFFICIENT_BATCH_SIZE
+                fi
+            fi
+            if [ "$CURRICULUM_THRESHOLD_EXPLICIT" = false ]; then
+                CURRICULUM_THRESHOLD=$SAMPLE_EFFICIENT_CURRICULUM_THRESHOLD
+            fi
+            if [ "$EARLY_CURRICULUM_THRESHOLD_EXPLICIT" = false ]; then
+                EARLY_CURRICULUM_THRESHOLD=$SAMPLE_EFFICIENT_EARLY_CURRICULUM_THRESHOLD
+            fi
+            if [ "$RELIABILITY_WINDOW_EXPLICIT" = false ]; then
+                RELIABILITY_WINDOW=$SAMPLE_EFFICIENT_RELIABILITY_WINDOW
+            fi
+            if [ "$EARLY_RELIABILITY_WINDOW_EXPLICIT" = false ]; then
+                EARLY_RELIABILITY_WINDOW=$SAMPLE_EFFICIENT_EARLY_RELIABILITY_WINDOW
+            fi
+            ;;
+        throughput)
+            if [ "$N_ENVS_EXPLICIT" = false ]; then
+                N_ENVS=$THROUGHPUT_N_ENVS
+            fi
+            if [ "$N_STEPS_EXPLICIT" = false ]; then
+                N_STEPS=$THROUGHPUT_N_STEPS
+            fi
+            if [ "$BATCH_SIZE_EXPLICIT" = false ]; then
+                if [ "$N_ENVS_EXPLICIT" = true ] || [ "$N_STEPS_EXPLICIT" = true ]; then
+                    BATCH_SIZE=$((N_ENVS * N_STEPS / 2))
+                else
+                    BATCH_SIZE=$THROUGHPUT_BATCH_SIZE
+                fi
+            fi
+            if [ "$CURRICULUM_THRESHOLD_EXPLICIT" = false ]; then
+                CURRICULUM_THRESHOLD=0.7
+            fi
+            if [ "$EARLY_CURRICULUM_THRESHOLD_EXPLICIT" = false ]; then
+                EARLY_CURRICULUM_THRESHOLD=0.7
+            fi
+            if [ "$RELIABILITY_WINDOW_EXPLICIT" = false ]; then
+                RELIABILITY_WINDOW=50
+            fi
+            if [ "$EARLY_RELIABILITY_WINDOW_EXPLICIT" = false ]; then
+                EARLY_RELIABILITY_WINDOW=50
+            fi
+            ;;
+        *)
+            echo "Unknown rollout profile: $selected_profile"
+            exit 1
+            ;;
+    esac
+
+    EFFECTIVE_ROLLOUT_PROFILE="$selected_profile"
+}
+
+apply_rollout_profile
 
 # GPU setup
 if [ "$SINGLE_GPU" = true ]; then
@@ -481,6 +659,10 @@ export MKL_NUM_THREADS=4
 # Calculate buffer size
 BUFFER_SIZE=$((N_ENVS * N_STEPS))
 EPISODES_PER_UPDATE=$((BUFFER_SIZE / 10))  # ~10 steps per episode
+if [ "$BATCH_SIZE" -gt "$BUFFER_SIZE" ]; then
+    echo "Clamping batch size from $BATCH_SIZE to rollout buffer size $BUFFER_SIZE"
+    BATCH_SIZE=$BUFFER_SIZE
+fi
 
 echo "======================================================================"
 if [ "$SINGLE_GPU" = true ]; then
@@ -497,6 +679,7 @@ else
 fi
 echo ""
 echo "Configuration:"
+echo "  - Rollout profile: $EFFECTIVE_ROLLOUT_PROFILE ($ROLLOUT_PROFILE_REASON)"
 echo "  - Parallel envs: $N_ENVS"
 echo "  - Steps per worker: $N_STEPS"
 echo "  - Buffer size: $BUFFER_SIZE samples"
@@ -550,15 +733,16 @@ echo "  - Early guided episode budget: $EARLY_GUIDED_EPISODE_BUDGET"
 echo "  - Early similarity placement budget: $EARLY_SIMILARITY_PLACEMENT_BUDGET"
 echo "  - Early guidance decay floor: $EARLY_GUIDANCE_DECAY_FLOOR"
 echo "  - Max observation dimension: $MAX_OBSERVATION_DIM"
+echo "  - Policy stack: $POLICY_STACK"
 echo "  - Feature extractor: $FEATURE_EXTRACTOR"
 echo "  - Feature dimension: $FEATURE_DIM"
 echo "  - Policy hidden dimension: $POLICY_HIDDEN_DIM"
 echo "  - Reference similarity bonus: $REFERENCE_SIMILARITY_BONUS"
 echo "  - Early reference similarity bonus: $EARLY_REFERENCE_SIMILARITY_BONUS"
-echo "  - Base efficiency bonus scale: $PHASE1_EFFICIENCY_BONUS_SCALE"
-echo "  - Base progressive bonus scale: $PHASE1_PROGRESSIVE_BONUS_SCALE"
-echo "  - Base terminal reward scale: $PHASE1_TERMINAL_REWARD_SCALE"
-echo "  - Phase 1 runs until: reliability achieved OR manual stop (Ctrl+C)"
+echo "  - Base efficiency bonus scale: $EFFICIENCY_BONUS_SCALE"
+echo "  - Base progressive bonus scale: $PROGRESSIVE_BONUS_SCALE"
+echo "  - Base terminal reward scale: $TERMINAL_REWARD_SCALE"
+echo "  - Training runs until: reliability achieved OR manual stop (Ctrl+C)"
 echo ""
 echo "Anti-Plateau Features:"
 echo "  - Checkpoints saved on: curriculum advancement, new best"
@@ -573,8 +757,9 @@ echo "======================================================================"
 echo ""
 
 # Build command
-CMD="python -m rl.train \
+CMD="$PYTHON_BIN -m rl.train \
     --batched-simulation \
+    --rollout-profile $EFFECTIVE_ROLLOUT_PROFILE \
     --n-envs $N_ENVS \
     --n-steps $N_STEPS \
     --n-steps-min $N_STEPS_MIN \
@@ -615,15 +800,16 @@ CMD="python -m rl.train \
     --early-guided-episode-budget $EARLY_GUIDED_EPISODE_BUDGET \
     --early-similarity-placement-budget $EARLY_SIMILARITY_PLACEMENT_BUDGET \
     --early-guidance-decay-floor $EARLY_GUIDANCE_DECAY_FLOOR \
+    --policy-stack $POLICY_STACK \
     --max-observation-dim $MAX_OBSERVATION_DIM \
     --feature-extractor $FEATURE_EXTRACTOR \
     --feature-dim $FEATURE_DIM \
     --policy-hidden-dim $POLICY_HIDDEN_DIM \
     --reference-similarity-bonus $REFERENCE_SIMILARITY_BONUS \
     --early-reference-similarity-bonus $EARLY_REFERENCE_SIMILARITY_BONUS \
-    --phase1-efficiency-bonus-scale $PHASE1_EFFICIENCY_BONUS_SCALE \
-    --phase1-progressive-bonus-scale $PHASE1_PROGRESSIVE_BONUS_SCALE \
-    --phase1-terminal-reward-scale $PHASE1_TERMINAL_REWARD_SCALE \
+    --efficiency-bonus-scale $EFFICIENCY_BONUS_SCALE \
+    --progressive-bonus-scale $PROGRESSIVE_BONUS_SCALE \
+    --terminal-reward-scale $TERMINAL_REWARD_SCALE \
     --stagnation-threshold $STAGNATION_THRESHOLD \
     --stagnation-grace $STAGNATION_GRACE"
 
@@ -632,12 +818,8 @@ if [ "$SINGLE_GPU" = false ] && [ -n "$WORKER_GPUS" ]; then
     CMD="$CMD --worker-gpus $WORKER_GPUS"
 fi
 
-if [ "$PHASE2" = true ]; then
-    CMD="$CMD --phase2 --max-buildings $MAX_BUILDINGS"
-fi
-
-if [ -n "$LOAD_MODEL" ]; then
-    CMD="$CMD --load-model $LOAD_MODEL"
+if [ -n "$MAX_BUILDINGS" ]; then
+    CMD="$CMD --max-buildings $MAX_BUILDINGS"
 fi
 
 if [ -n "$SCENE" ]; then
@@ -659,4 +841,3 @@ echo "End: $(date)"
 echo "======================================================================"
 
 exit $EXIT_CODE
-

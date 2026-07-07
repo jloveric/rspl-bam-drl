@@ -54,13 +54,6 @@ def parse_args():
     )
     
     parser.add_argument(
-        '--resume',
-        type=str,
-        default=None,
-        help='Path to model to resume training from'
-    )
-    
-    parser.add_argument(
         '--seed',
         type=int,
         default=42,
@@ -114,15 +107,8 @@ def main():
     print(f"Setting up {args.n_envs} parallel environments...")
     agent.setup_envs(n_envs=args.n_envs)
     
-    # Initialize or resume model
-    if args.resume:
-        print(f"Resuming training from {args.resume}...")
-        agent.initialize_model(pretrained_path=args.resume)
-        reset_timesteps = False
-    else:
-        print("Initializing new model...")
-        agent.initialize_model()
-        reset_timesteps = True
+    print("Initializing new model...")
+    agent.initialize_model()
     
     # Print training configuration
     total_timesteps = agent.config['training']['total_timesteps']
@@ -139,11 +125,13 @@ def main():
     
     # Train
     print("Starting training...")
+    training_completed = False
     try:
         agent.train(
             total_timesteps=total_timesteps,
-            reset_num_timesteps=reset_timesteps,
+            reset_num_timesteps=True,
         )
+        training_completed = True
         print("\nTraining completed successfully!")
         
     except KeyboardInterrupt:
@@ -152,17 +140,19 @@ def main():
         interrupted_path = os.path.join(args.output_dir, 'interrupted_model.zip')
         agent.save(interrupted_path)
         print(f"Saved interrupted model to {interrupted_path}")
-    
+
     finally:
         agent.close()
-    
+
+    if not training_completed:
+        return
+
     # Final evaluation
     print("\nRunning final evaluation...")
     agent.setup_envs(n_envs=1)
-    agent.initialize_model(pretrained_path=os.path.join(args.output_dir, 'final_model.zip'))
-    
+
     results = agent.evaluate(n_episodes=10, deterministic=True)
-    
+
     print("\n" + "=" * 60)
     print("Final Evaluation Results")
     print("=" * 60)

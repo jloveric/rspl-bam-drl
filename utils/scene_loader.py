@@ -10,11 +10,36 @@ buildable area to an irregular region within the site grid.
 """
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import yaml
 from matplotlib.path import Path as MplPath
+
+
+def _polygon_to_path(vertices: List[List[float]]) -> MplPath:
+    """Create a closed matplotlib path from polygon vertices."""
+    closed_vertices = vertices + [vertices[0]]
+    codes = (
+        [MplPath.MOVETO]
+        + [MplPath.LINETO] * (len(closed_vertices) - 2)
+        + [MplPath.CLOSEPOLY]
+    )
+    return MplPath(closed_vertices, codes)
+
+
+def _rasterize_polygon(
+    vertices: List[List[float]],
+    site_width: int,
+    site_height: int,
+) -> np.ndarray:
+    """Rasterize one polygon into a boolean site mask."""
+    xs = np.arange(site_width)
+    ys = np.arange(site_height)
+    xx, yy = np.meshgrid(xs, ys)
+    points = np.column_stack([xx.ravel(), yy.ravel()])
+    polygon = _polygon_to_path(vertices)
+    return polygon.contains_points(points).reshape(site_height, site_width)
 
 
 @dataclass
@@ -92,7 +117,7 @@ class Obstacle:
         
         return x_overlap and y_overlap
     
-    def to_dict(self) -> dict:
+    def to_dict(self) -> Dict[str, Any]:
         """Convert obstacle to dictionary representation."""
         return {
             'name': self.name,
@@ -104,7 +129,7 @@ class Obstacle:
         }
     
     @classmethod
-    def from_dict(cls, data: dict) -> 'Obstacle':
+    def from_dict(cls, data: Dict[str, Any]) -> 'Obstacle':
         """Create an Obstacle from a dictionary."""
         return cls(
             name=data.get('name', 'unnamed'),
@@ -122,9 +147,9 @@ class Scene:
     Represents a complete scene configuration.
     
     A scene defines the site layout including any obstacles that affect
-    building placement and sunlight simulation.  Optionally includes a
-    polygon *boundary* that restricts the buildable area to an irregular
-    sub-region of the site grid.
+    building placement and sunlight simulation. Optionally includes an
+    outer polygon *boundary* and one or more inner *cutout* polygons that
+    subtract unusable regions from the site.
     
     Attributes:
         name: Human-readable scene identifier
@@ -136,6 +161,9 @@ class Scene:
                   buildable region.  Positions outside this polygon are
                   treated as invalid for placement.  ``None`` means the
                   entire site is buildable (backward-compatible default).
+        cutouts: Inner polygons [[ [x,y], ... ], ...] subtracted from the
+                 outer site/boundary. These do not cast shadows; they only
+                 remove buildable area from the action mask.
     """
     name: str
     description: str = ""
@@ -143,8 +171,9 @@ class Scene:
     site_width: int = 200
     site_height: int = 200
     boundary: Optional[List[List[float]]] = None
+    cutouts: List[List[List[float]]] = field(default_factory=list)
 
-    _boundary_mask_cache: Optional[np.ndarray] = field(
+    _buildable_mask_cache: Optional[np.ndarray] = field(
         default=None, init=False, repr=False, compare=False,
     )
     
@@ -157,43 +186,53 @@ class Scene:
         """
         return [(obs.x, obs.y) for obs in self.obstacles]
 
-    def get_boundary_mask(self) -> np.ndarray:
+    def get_buildable_mask(self) -> np.ndarray:
         """
-        Rasterize the boundary polygon into a boolean mask.
+        Rasterize the full buildable area into a boolean mask.
 
         Returns:
             (site_height, site_width) boolean ndarray where ``True``
-            means the position is inside the boundary (buildable).
-            If no boundary is defined, every position is ``True``.
+            means the position is buildable after applying the outer
+            boundary and subtracting any inner cutouts.
         """
-        if self._boundary_mask_cache is not None:
-            return self._boundary_mask_cache
+        if self._buildable_mask_cache is not None:
+            return self._buildable_mask_cache
 
         if self.boundary is None:
             mask = np.ones((self.site_height, self.site_width), dtype=bool)
         else:
-            xs = np.arange(self.site_width)
-            ys = np.arange(self.site_height)
-            xx, yy = np.meshgrid(xs, ys)
-            points = np.column_stack([xx.ravel(), yy.ravel()])
-
-            verts = self.boundary + [self.boundary[0]]
-            codes = (
-                [MplPath.MOVETO]
-                + [MplPath.LINETO] * (len(verts) - 2)
-                + [MplPath.CLOSEPOLY]
-            )
-            polygon = MplPath(verts, codes)
-            mask = polygon.contains_points(points).reshape(
-                self.site_height, self.site_width
+            mask = _rasterize_polygon(
+                self.boundary,
+                self.site_width,
+                self.site_height,
             )
 
-        self._boundary_mask_cache = mask
+        for cutout in self.cutouts:
+            cutout_mask = _rasterize_polygon(
+                cutout,
+                self.site_width,
+                self.site_height,
+            )
+            mask &= ~cutout_mask
+
+        self._buildable_mask_cache = mask
         return mask
+
+    def get_boundary_mask(self) -> np.ndarray:
+        """Backward-compatible alias for the full buildable mask.
+
+        This now reflects the effective scene mask after applying the outer
+        boundary and subtracting any cutout polygons.
+        """
+        return self.get_buildable_mask()
 
     def has_boundary(self) -> bool:
         """Return True if a non-empty polygon boundary is defined."""
         return self.boundary is not None and len(self.boundary) >= 3
+
+    def has_cutouts(self) -> bool:
+        """Return True if one or more valid cutout polygons are defined."""
+        return len(self.cutouts) > 0
     
     def is_position_blocked(
         self, 
@@ -221,9 +260,9 @@ class Scene:
                 return True
         return False
     
-    def to_dict(self) -> dict:
+    def to_dict(self) -> Dict[str, Any]:
         """Convert scene to dictionary representation."""
-        result: dict = {
+        result: Dict[str, Any] = {
             'name': self.name,
             'description': self.description,
             'site': {
@@ -234,10 +273,12 @@ class Scene:
         }
         if self.boundary is not None:
             result['boundary'] = self.boundary
+        if self.cutouts:
+            result['cutouts'] = self.cutouts
         return result
     
     @classmethod
-    def from_dict(cls, data: dict) -> 'Scene':
+    def from_dict(cls, data: Dict[str, Any]) -> 'Scene':
         """Create a Scene from a dictionary."""
         obstacles = [
             Obstacle.from_dict(obs_data) 
@@ -250,6 +291,11 @@ class Scene:
         if raw_boundary is not None and len(raw_boundary) >= 3:
             boundary = [[float(p[0]), float(p[1])] for p in raw_boundary]
 
+        cutouts: List[List[List[float]]] = []
+        for raw_cutout in data.get('cutouts', []):
+            if raw_cutout is not None and len(raw_cutout) >= 3:
+                cutouts.append([[float(p[0]), float(p[1])] for p in raw_cutout])
+
         return cls(
             name=data.get('name', 'unnamed'),
             description=data.get('description', ''),
@@ -257,6 +303,7 @@ class Scene:
             site_width=int(site_data.get('width', 200)),
             site_height=int(site_data.get('height', 200)),
             boundary=boundary,
+            cutouts=cutouts,
         )
     
     @classmethod

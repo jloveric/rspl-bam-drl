@@ -191,40 +191,40 @@ class BatchedSunlightVecEnv(VecEnv if HAS_SB3 else object):
         self._actions = None
         
         perf_start = time.perf_counter()
-        # Phase 1: Apply actions to all environments (without simulation)
-        # Each environment updates its building state but skips simulation
+        # Stage 1: Apply actions to all environments (without simulation)
+        # Each environment updates its building state but skips simulation.
         partial_results = []
         for i, env in enumerate(self.envs):
             # Apply action in deferred mode - this updates buildings but doesn't run simulation
             obs, reward, terminated, truncated, info = env.step_deferred(int(actions[i]))
             partial_results.append((obs, reward, terminated, truncated, info))
-        phase1_end = time.perf_counter()
+        stage1_end = time.perf_counter()
         
-        # Phase 2: Collect building states from all environments
+        # Stage 2: Collect building states from all environments.
         all_buildings = [env.buildings.copy() for env in self.envs]
-        phase2_end = time.perf_counter()
+        stage2_end = time.perf_counter()
         
-        # Phase 3: Run ONE batched GPU simulation
+        # Stage 3: Run one batched GPU simulation.
         if self.use_shadow_projection:
             sunlight_grids = self.batched_analyzer.analyze_batched_shadow(all_buildings)
         else:
             sunlight_grids = self.batched_analyzer.analyze_batched(all_buildings)
-        phase3_end = time.perf_counter()
+        stage3_end = time.perf_counter()
         
-        # Phase 4: Recompute sunlight masks in batch and distribute results.
+        # Stage 4: Recompute sunlight masks in batch and distribute results.
         batched_masks = BuildingLayoutEnv.compute_sunlight_feasibility_masks_batch(
             self.envs, sunlight_grids
         )
-        phase4_mask_end = time.perf_counter()
+        stage4_mask_end = time.perf_counter()
         for i, env in enumerate(self.envs):
             env.apply_batched_simulation_result(
                 sunlight_grids[i],
                 precomputed_mask=batched_masks[i],
                 defer_mask_recompute=False,
             )
-        phase4_apply_end = time.perf_counter()
+        stage4_apply_end = time.perf_counter()
         
-        # Phase 5: Finalize step results (compute rewards, masks, observations)
+        # Stage 5: Finalize rewards, observations, and done flags.
         observations = []
         rewards = []
         terminateds = []
@@ -245,7 +245,7 @@ class BatchedSunlightVecEnv(VecEnv if HAS_SB3 else object):
             truncateds.append(truncated)
             infos.append(info)
             self._needs_reset[i] = False
-        phase5_end = time.perf_counter()
+        stage5_end = time.perf_counter()
         
         # Stack results
         obs_array = _stack_observations(observations)
@@ -258,13 +258,13 @@ class BatchedSunlightVecEnv(VecEnv if HAS_SB3 else object):
         if PERF_DEBUG:
             print(
                 "[PERF][BatchedSunlightVecEnv.step_wait] "
-                f"phase1_step_deferred={phase1_end - perf_start:.4f}s, "
-                f"phase2_collect_buildings={phase2_end - phase1_end:.4f}s, "
-                f"phase3_batched_sim={phase3_end - phase2_end:.4f}s, "
-                f"phase4_mask_batch={phase4_mask_end - phase3_end:.4f}s, "
-                f"phase4_apply_results={phase4_apply_end - phase4_mask_end:.4f}s, "
-                f"phase5_finalize={phase5_end - phase4_apply_end:.4f}s, "
-                f"total={phase5_end - perf_start:.4f}s"
+                f"stage1_step_deferred={stage1_end - perf_start:.4f}s, "
+                f"stage2_collect_buildings={stage2_end - stage1_end:.4f}s, "
+                f"stage3_batched_sim={stage3_end - stage2_end:.4f}s, "
+                f"stage4_mask_batch={stage4_mask_end - stage3_end:.4f}s, "
+                f"stage4_apply_results={stage4_apply_end - stage4_mask_end:.4f}s, "
+                f"stage5_finalize={stage5_end - stage4_apply_end:.4f}s, "
+                f"total={stage5_end - perf_start:.4f}s"
             )
         
         return obs_array, reward_array, done_array, infos
@@ -480,14 +480,14 @@ class MultiGPUBatchedVecEnv(VecEnv if HAS_SB3 else object):
         gpu_ids: List[int],
         envs_per_gpu: List[int],
         scene_path: Optional[str] = None,
-        phase2: bool = False,
         max_buildings: Optional[int] = None,
         base_seed: int = 42,
         use_shadow_projection: bool = False,
         max_observation_dim: Optional[int] = 200,
-        phase1_efficiency_bonus_scale: float = 0.0,
-        phase1_progressive_bonus_scale: float = 0.0,
-        phase1_terminal_reward_scale: float = 0.0,
+        policy_observation_mode: str = "multi-input",
+        efficiency_bonus_scale: float = 0.0,
+        progressive_bonus_scale: float = 0.0,
+        terminal_reward_scale: float = 0.0,
     ):
         """
         Initialize multi-GPU batched environment.
@@ -496,8 +496,7 @@ class MultiGPUBatchedVecEnv(VecEnv if HAS_SB3 else object):
             gpu_ids: List of GPU IDs to use (e.g., [0, 1, 2, 3, 4, 5, 6, 7])
             envs_per_gpu: Number of environments per GPU (e.g., [16, 16, 16, ...])
             scene_path: Path to scene configuration
-            phase2: Whether to use Phase2MonitorEnv
-            max_buildings: Maximum buildings for Phase 2
+            max_buildings: Optional environment-level building cap
             base_seed: Random seed base
             use_shadow_projection: If True, use fast O(buildings × rays) shadow projection
                                    instead of O(grid_points × rays × triangles) ray-tracing.
@@ -507,23 +506,23 @@ class MultiGPUBatchedVecEnv(VecEnv if HAS_SB3 else object):
         self.n_gpus = len(gpu_ids)
         self.num_envs = sum(envs_per_gpu)
         self.scene_path = scene_path
-        self.phase2 = phase2
         self.max_buildings = max_buildings
         self._base_seed = base_seed
         self.use_shadow_projection = use_shadow_projection
         self.max_observation_dim = max_observation_dim
-        self.phase1_efficiency_bonus_scale = phase1_efficiency_bonus_scale
-        self.phase1_progressive_bonus_scale = phase1_progressive_bonus_scale
-        self.phase1_terminal_reward_scale = phase1_terminal_reward_scale
+        self.policy_observation_mode = policy_observation_mode
+        self.efficiency_bonus_scale = efficiency_bonus_scale
+        self.progressive_bonus_scale = progressive_bonus_scale
+        self.terminal_reward_scale = terminal_reward_scale
         self._cached_action_masks: Optional[np.ndarray] = None
         
         # Infer spaces from scene metadata (no full env or simulator init).
         from envs.building_layout_env import infer_env_spaces
         observation_space, action_space = infer_env_spaces(
             scene_path=scene_path,
-            phase2=phase2,
             max_buildings=max_buildings,
             max_observation_dim=max_observation_dim,
+            policy_observation_mode=policy_observation_mode,
         )
         
         # VecEnv interface
@@ -550,14 +549,14 @@ class MultiGPUBatchedVecEnv(VecEnv if HAS_SB3 else object):
                     gpu_id,
                     n_envs,
                     scene_path,
-                    phase2,
                     max_buildings,
                     base_seed + env_offset,
                     use_shadow_projection,
                     max_observation_dim,
-                    phase1_efficiency_bonus_scale,
-                    phase1_progressive_bonus_scale,
-                    phase1_terminal_reward_scale,
+                    policy_observation_mode,
+                    efficiency_bonus_scale,
+                    progressive_bonus_scale,
+                    terminal_reward_scale,
                 ),
                 daemon=True,
             )
@@ -748,14 +747,14 @@ def _gpu_worker(
     gpu_id: int,
     n_envs: int,
     scene_path: Optional[str],
-    phase2: bool,
     max_buildings: Optional[int],
     seed: int,
     use_shadow_projection: bool = False,
     max_observation_dim: Optional[int] = 200,
-    phase1_efficiency_bonus_scale: float = 0.0,
-    phase1_progressive_bonus_scale: float = 0.0,
-    phase1_terminal_reward_scale: float = 0.0,
+    policy_observation_mode: str = "multi-input",
+    efficiency_bonus_scale: float = 0.0,
+    progressive_bonus_scale: float = 0.0,
+    terminal_reward_scale: float = 0.0,
 ):
     """
     Worker process that runs BatchedSunlightVecEnv on a single GPU.
@@ -769,7 +768,7 @@ def _gpu_worker(
     os.environ['CUDA_VISIBLE_DEVICES'] = str(gpu_id)
     
     # Now import and create environments
-    from rl.env_wrappers import EpisodeMonitorEnv, Phase2MonitorEnv
+    from rl.env_wrappers import EpisodeMonitorEnv
     
     try:
         # Device 0 is now our assigned GPU (due to CUDA_VISIBLE_DEVICES)
@@ -779,33 +778,23 @@ def _gpu_worker(
         # Create environments with deferred simulation
         envs = []
         for i in range(n_envs):
-            if phase2:
-                env = Phase2MonitorEnv(
-                    use_mock_simulation=False,
-                    max_buildings=max_buildings,
-                    remain_threshold=0.001,
-                    force_cpu=False,
-                    scene_path=scene_path,
-                    deferred_simulation=True,
-                    max_observation_dim=max_observation_dim,
-                    phase1_efficiency_bonus_scale=phase1_efficiency_bonus_scale,
-                    phase1_progressive_bonus_scale=phase1_progressive_bonus_scale,
-                    phase1_terminal_reward_scale=phase1_terminal_reward_scale,
-                )
-            else:
-                env = EpisodeMonitorEnv(
-                    use_mock_simulation=False,
-                    max_buildings=None,
-                    remain_threshold=0.001,
-                    force_cpu=False,
-                    scene_path=scene_path,
-                    deferred_simulation=True,
-                    max_observation_dim=max_observation_dim,
-                    phase1_efficiency_bonus_scale=phase1_efficiency_bonus_scale,
-                    phase1_progressive_bonus_scale=phase1_progressive_bonus_scale,
-                    phase1_terminal_reward_scale=phase1_terminal_reward_scale,
-                )
+            env = EpisodeMonitorEnv(
+                use_mock_simulation=False,
+                max_buildings=max_buildings,
+                remain_threshold=0.001,
+                force_cpu=False,
+                scene_path=scene_path,
+                deferred_simulation=True,
+                max_observation_dim=max_observation_dim,
+                policy_observation_mode=policy_observation_mode,
+                efficiency_bonus_scale=efficiency_bonus_scale,
+                progressive_bonus_scale=progressive_bonus_scale,
+                terminal_reward_scale=terminal_reward_scale,
+                guided_reset_use_shadow_projection=use_shadow_projection,
+            )
             envs.append(env)
+        if envs:
+            envs[0].prewarm_guided_start_resources()
         
         # Create BatchedSunlightVecEnv
         vec_env = BatchedSunlightVecEnv(

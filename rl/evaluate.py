@@ -24,11 +24,14 @@ from sb3_contrib.common.wrappers import ActionMasker
 from stable_baselines3.common.monitor import Monitor
 
 from envs.building_layout_env import BuildingLayoutEnv
+from utils.sb3_compat import ensure_maskable_categorical_simplex_patch
 from utils.visualize import (
     visualize_layout,
     visualize_episode,
     create_layout_animation,
 )
+
+ensure_maskable_categorical_simplex_patch()
 
 
 def mask_fn(env):
@@ -220,7 +223,7 @@ def main():
     
     # Load model directly with MaskablePPO
     print(f"Loading model from {args.model}...")
-    model = MaskablePPO.load(args.model)
+    model = MaskablePPO.load(args.model, device="cpu")
     
     # Create evaluation environment with ActionMasker wrapper
     base_env = BuildingLayoutEnv(

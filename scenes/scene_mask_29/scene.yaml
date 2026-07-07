@@ -1,0 +1,16 @@
+# Mask Scene 29: Centered wide rectangle 300x150
+
+name: "mask_scene_29"
+description: "Centered 300x150 rectangle, long east-west and narrow north-south"
+
+site:
+  width: 400
+  height: 400
+
+boundary:
+  - [50, 125]
+  - [350, 125]
+  - [350, 275]
+  - [50, 275]
+
+obstacles: []

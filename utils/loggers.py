@@ -40,7 +40,11 @@ class TensorBoardLogger:
                 from torch.utils.tensorboard import SummaryWriter
                 self._writer = SummaryWriter(self.log_dir)
             except ImportError:
-                print("TensorBoard not available. Install with: pip install tensorboard")
+                print(
+                    "TensorBoard not available. Install with: "
+                    "pip install -i https://pypi.tuna.tsinghua.edu.cn/simple "
+                    "--trusted-host pypi.tuna.tsinghua.edu.cn tensorboard"
+                )
                 self._writer = None
         return self._writer
     

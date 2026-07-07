@@ -41,7 +41,6 @@ def run_collection_case(
         gpu_ids=[0, 1],
         envs_per_gpu=envs_per_gpu,
         scene_path="scenes/scene1_large/scene.yaml",
-        phase2=False,
         use_shadow_projection=True,
     )
     env.reset()

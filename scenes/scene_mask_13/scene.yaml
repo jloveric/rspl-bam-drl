@@ -1,0 +1,25 @@
+# Mask Scene 13: Full site with two rectangular cutouts
+# =============================================================================
+# Source geometry: coordinate.json id 12
+# Two separate rectangular holes are removed from opposite quadrants of the
+# 400x400 site.
+# =============================================================================
+
+name: "mask_scene_13"
+description: "Full 400x400 site with two separated 75x75 rectangular cutouts"
+
+site:
+  width: 400
+  height: 400
+
+cutouts:
+  - - [75, 250]
+    - [150, 250]
+    - [150, 325]
+    - [75, 325]
+  - - [250, 75]
+    - [325, 75]
+    - [325, 150]
+    - [250, 150]
+
+obstacles: []

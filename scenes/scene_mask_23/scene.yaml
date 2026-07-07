@@ -1,0 +1,16 @@
+# Mask Scene 23: Centered tall rectangle 125x250
+
+name: "mask_scene_23"
+description: "Centered 125x250 rectangle, narrow east-west and long north-south"
+
+site:
+  width: 400
+  height: 400
+
+boundary:
+  - [137.5, 75]
+  - [262.5, 75]
+  - [262.5, 325]
+  - [137.5, 325]
+
+obstacles: []

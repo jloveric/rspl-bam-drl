@@ -27,6 +27,9 @@ from sb3_contrib import MaskablePPO
 
 from envs.batched_vec_env import MultiGPUBatchedVecEnv
 from rl.networks import CustomCNN
+from utils.sb3_compat import ensure_maskable_categorical_simplex_patch
+
+ensure_maskable_categorical_simplex_patch()
 
 
 @dataclass
@@ -131,7 +134,6 @@ def run_one_case(
             gpu_ids=[worker_gpu],
             envs_per_gpu=[n_envs],
             scene_path=scene_path,
-            phase2=False,
             max_buildings=None,
             base_seed=seed,
             use_shadow_projection=use_shadow_projection,

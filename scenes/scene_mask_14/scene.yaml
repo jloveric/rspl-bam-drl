@@ -1,0 +1,21 @@
+# Mask Scene 14: Full site with diagonal parallelogram cutout
+# =============================================================================
+# Source geometry: coordinate.json id 13
+# A narrow slanted band is removed from bottom to top, producing two large
+# buildable regions on either side of the diagonal strip.
+# =============================================================================
+
+name: "mask_scene_14"
+description: "Full 400x400 site with a diagonal parallelogram cutout band"
+
+site:
+  width: 400
+  height: 400
+
+cutouts:
+  - - [125, 0]
+    - [175, 0]
+    - [275, 400]
+    - [225, 400]
+
+obstacles: []

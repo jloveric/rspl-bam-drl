@@ -9,10 +9,11 @@ Creates two images for each scene folder:
 Usage:
     python scripts/generate_scene_images.py
 """
-import sys
 import os
-import numpy as np
 from pathlib import Path
+import sys
+
+import numpy as np
 
 # Add project root to path
 project_root = Path(__file__).parent.parent
@@ -22,8 +23,9 @@ os.chdir(project_root)
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
-from matplotlib.patches import Rectangle, FancyBboxPatch
 from matplotlib.gridspec import GridSpec
+from matplotlib.patches import FancyBboxPatch, Polygon as MplPolygon, Rectangle
+from scipy.ndimage import binary_erosion
 
 from utils.scene_loader import load_scene, Scene
 from utils.visualize import (
@@ -42,68 +44,146 @@ BUILDING_WIDTH = 35
 BUILDING_DEPTH = 16
 
 
-def render_scene_layout(scene: Scene, save_path: str):
+def render_scene_layout(scene: Scene, save_path: str) -> None:
     """
-    Render a simple layout image showing just obstacles and site boundary.
-    No sunlight simulation, no heatmap - just the geometric layout.
+    Render a simple layout image showing obstacles, site boundary, and
+    polygon mask geometry (boundary and/or cutouts). No sunlight simulation.
     """
-    # Use scene dimensions (per-scene configurable)
     site_width = scene.site_width
     site_height = scene.site_height
-    
-    # Keep figure size consistent for readable fonts
+
     fig, ax = plt.subplots(1, 1, figsize=(10, 10))
-    
-    # Background
     ax.set_facecolor('#f5f5f5')
-    
-    # Site boundary
+
+    has_scene_mask = scene.has_boundary() or scene.has_cutouts()
+    if has_scene_mask:
+        site_bg = Rectangle(
+            (0, 0),
+            site_width,
+            site_height,
+            linewidth=0,
+            facecolor='#d0d0d0',
+            alpha=0.6,
+            zorder=1,
+        )
+        ax.add_patch(site_bg)
+
+        if scene.has_boundary():
+            allowed_region = MplPolygon(
+                [tuple(p) for p in scene.boundary],
+                closed=True,
+                facecolor='white',
+                edgecolor='#2266cc',
+                linewidth=2.5,
+                alpha=0.95,
+                zorder=2,
+            )
+        else:
+            allowed_region = Rectangle(
+                (0, 0),
+                site_width,
+                site_height,
+                linewidth=0,
+                facecolor='white',
+                alpha=0.95,
+                zorder=2,
+            )
+        ax.add_patch(allowed_region)
+
+        for cutout in scene.cutouts:
+            cutout_patch = MplPolygon(
+                [tuple(p) for p in cutout],
+                closed=True,
+                facecolor='#cfcfcf',
+                edgecolor='#555555',
+                linewidth=2.0,
+                alpha=0.95,
+                zorder=4,
+            )
+            ax.add_patch(cutout_patch)
+
+        raw_mask = scene.get_buildable_mask()
+        kernel = np.ones((BUILDING_DEPTH + 1, BUILDING_WIDTH), dtype=bool)
+        eroded = binary_erosion(raw_mask, structure=kernel).astype(np.float32)
+
+        eroded_rgba = np.zeros((*eroded.shape, 4), dtype=np.float32)
+        eroded_rgba[eroded > 0] = [0.2, 0.5, 0.9, 0.12]
+        ax.imshow(
+            eroded_rgba,
+            origin='lower',
+            extent=[0, site_width, 0, site_height],
+            zorder=3,
+            interpolation='nearest',
+        )
+
+        allowed_pct = raw_mask.sum() / (site_width * site_height) * 100
+        buildable_pct = eroded.sum() / (site_width * site_height) * 100
+        ax.text(
+            site_width * 0.02,
+            site_height * 0.98,
+            f'Allowed area: {allowed_pct:.1f}%\n'
+            f'Buildable area: {buildable_pct:.1f}%',
+            ha='left',
+            va='top',
+            fontsize=10,
+            bbox=dict(
+                boxstyle='round,pad=0.4',
+                facecolor='white',
+                edgecolor='#2266cc',
+                alpha=0.9,
+            ),
+            zorder=6,
+        )
+
+    # Site border (always drawn)
     site_rect = Rectangle(
         (0, 0), site_width, site_height,
-        linewidth=2, edgecolor='black', facecolor='none',
+        linewidth=2, edgecolor='black', facecolor='none', zorder=4,
     )
     ax.add_patch(site_rect)
-    
+
     # Draw obstacles in gray
     for obs in scene.obstacles:
         x_min = obs.x - obs.width / 2
         y_min = obs.y - obs.depth / 2
-        
+
         obstacle_rect = FancyBboxPatch(
             (x_min, y_min), obs.width, obs.depth,
             boxstyle="round,pad=0.02",
             linewidth=2,
-            edgecolor='#404040',  # Dark gray edge
-            facecolor='#808080',  # Medium gray fill
-            alpha=0.9,
+            edgecolor='#404040',
+            facecolor='#808080',
+            alpha=0.9, zorder=5,
         )
         ax.add_patch(obstacle_rect)
-        
-        # Label
+
         ax.annotate(
-            obs.name,
-            (obs.x, obs.y),
+            obs.name, (obs.x, obs.y),
             ha='center', va='center',
-            fontsize=9, fontweight='bold',
-            color='white',
+            fontsize=9, fontweight='bold', color='white',
             bbox=dict(boxstyle='round,pad=0.2', facecolor='#404040', alpha=0.8),
+            zorder=6,
         )
-    
+
     ax.set_xlim(0, site_width)
     ax.set_ylim(0, site_height)
     ax.set_aspect('equal')
     ax.set_xlabel('X (East-West) [m]', fontsize=11)
     ax.set_ylabel('Y (North-South) [m]', fontsize=11)
     ax.set_title(f'Scene Layout: {scene.name}\n(No simulation)', fontsize=14, fontweight='bold')
-    ax.grid(True, alpha=0.3)
-    
+    ax.grid(True, alpha=0.3, zorder=1)
+
     plt.tight_layout()
     plt.savefig(save_path, dpi=150, bbox_inches='tight', facecolor='white')
     plt.close(fig)
     print(f"  Saved: {save_path}")
 
 
-def render_scene_simulation(scene: Scene, save_path: str, use_shadow_projection: bool = True):
+def render_scene_simulation(
+    scene: Scene,
+    save_path: str,
+    use_shadow_projection: bool = True,
+) -> None:
     """
     Render the scene in the EXACT style of visualize_layout_with_quality()
     from the training script. This creates:
@@ -148,7 +228,11 @@ def render_scene_simulation(scene: Scene, save_path: str, use_shadow_projection:
     _render_with_quality_style(scene, sunlight_grid, save_path)
 
 
-def _render_with_quality_style(scene: Scene, sunlight_map: np.ndarray, save_path: str):
+def _render_with_quality_style(
+    scene: Scene,
+    sunlight_map: np.ndarray,
+    save_path: str,
+) -> None:
     """
     Render scene in the exact style of visualize_layout_with_quality() from training script.
     """
@@ -310,7 +394,7 @@ def _render_with_quality_style(scene: Scene, sunlight_map: np.ndarray, save_path
     print(f"  Saved: {save_path}")
 
 
-def main():
+def main() -> None:
     """Generate images for all scene folders"""
     print("\n" + "="*70)
     print("GENERATING SCENE IMAGES")
