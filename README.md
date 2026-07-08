@@ -32,6 +32,13 @@ changing the core algorithmic training flow reported in the paper.
 Large generated artifacts such as logs, checkpoints, rendered layouts, and result
 folders are intentionally excluded from the source tree.
 
+## Maintenance
+
+This repository is released as a research artifact accompanying the paper. We do
+not plan to actively maintain this codebase, add new features, or provide long-term
+compatibility support for future dependency versions. Issues and pull requests may
+be reviewed on a best-effort basis.
+
 ## Repository Layout
 
 ```text
