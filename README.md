@@ -133,6 +133,30 @@ metric coverage summaries, and a Markdown report.
 Inference helpers load trained checkpoints and export ranked candidate layouts,
 coordinates, renders, and aggregate summaries.
 
+### Local layout app
+
+On the CUDA host, launch the browser interface with [uv](https://docs.astral.sh/uv/)
+and the repository's existing Python environment:
+
+```bash
+./run_layout_app.sh
+```
+
+The launcher listens on all IPv4 interfaces. Open
+[Site Plan Studio](http://10.9.27.37:8876) from a machine that can reach the CUDA
+host. Use `--host` to bind to a specific interface. Draw a site boundary and
+cutouts, or import a scene YAML to supply exact coordinates and obstacles.
+Choose a candidate count and seed, then generate layouts. Results are saved
+in `results/layout_app/` and can be reopened in the Results tab.
+
+The app defaults to the newest local `best_model.zip`. Use `--model` to select
+another trusted checkpoint, and `--scene` if its original scene is missing from
+the sibling run config. Site geometry must fit the checkpoint's canvas in
+meters. For example, a smaller site on a 200 × 200 m canvas is represented by a
+boundary mask at its original scale.
+
+### Inference CLI
+
 ```bash
 python scripts/run_local_inference.py \
   --model results/scene1_train_<timestamp>/models/best_model.zip \

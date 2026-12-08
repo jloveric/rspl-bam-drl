@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Site Plan Studio</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="masthead-inner">
+      <div class="brand"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>Site Plan Studio</div>
+      <nav aria-label="Workspace">
+        <button id="generate-nav" class="nav-button active" aria-current="page">Generate</button>
+        <button id="results-nav" class="nav-button">Results</button>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section id="generate-view">
+      <div class="page-title">
+        <h1>Generate site layouts</h1>
+        <p>Define the buildable area and compare candidate building placements.</p>
+      </div>
+      <div class="workspace">
+        <form id="generate-form" class="panel input-panel">
+          <h2>Site input</h2>
+          <label for="preset">Starting geometry</label>
+          <select id="preset"><option value="default">Original site</option><option value="notch">L-shaped site</option><option value="custom" disabled>Custom site</option></select>
+          <label for="site-name">Site name</label>
+          <input id="site-name" maxlength="100" required>
+          <details id="yaml-panel">
+            <summary>Import scene YAML</summary>
+            <input id="yaml-file" type="file" accept=".yaml,.yml,text/yaml" aria-label="Choose a scene YAML file">
+            <label for="yaml-source">Or paste YAML</label>
+            <textarea id="yaml-source" rows="5" spellcheck="false" placeholder="site: {width: 200, height: 200}"></textarea>
+            <button type="button" id="apply-yaml" class="secondary">Apply YAML</button>
+          </details>
+          <div class="settings">
+            <h2>Generation settings</h2>
+            <div class="fields">
+              <label for="count">Candidates<input id="count" type="number" min="1" max="64" value="8" required></label>
+              <label for="seed">Seed<input id="seed" type="number" min="0" max="4294967295" value="42" required></label>
+            </div>
+          </div>
+          <button type="submit" id="generate-button" class="primary" disabled>Generate layouts <span aria-hidden="true">→</span></button>
+          <p id="run-status" class="status" role="status"></p>
+          <a id="error-log" class="text-link" hidden target="_blank" rel="noopener">Open inference log</a>
+        </form>
+        <div class="panel preview-panel">
+          <div class="preview-header">
+            <div><h2>Site preview</h2><p id="canvas-size"></p></div>
+            <div class="preview-tools" aria-label="Drawing tools">
+              <button type="button" id="draw-boundary" class="secondary" disabled>Draw boundary</button>
+              <button type="button" id="draw-cutout" class="secondary" disabled>Add cutout</button>
+            </div>
+          </div>
+          <div class="canvas-frame">
+            <canvas id="site-canvas" width="720" height="625" aria-label="Site geometry preview. Use the scene YAML input to enter exact coordinates."></canvas>
+          </div>
+          <div id="drawing-controls" class="drawing-controls" hidden>
+            <p>Click vertices on the grid, then finish the polygon.</p>
+            <div class="preview-tools">
+              <button type="button" id="undo" class="secondary">Undo point</button>
+              <button type="button" id="cancel-draw" class="secondary">Cancel</button>
+              <button type="button" id="finish-draw" class="secondary" disabled>Finish polygon</button>
+            </div>
+          </div>
+          <div class="legend" aria-label="Map legend">
+            <span><i class="swatch buildable"></i>Buildable area</span>
+            <span><i class="swatch cutout"></i>Cutout</span>
+            <span><i class="swatch obstacle"></i>Obstacle</span>
+            <button type="button" id="clear-cutouts" class="link-button" hidden>Clear cutouts</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="results-view" hidden>
+      <div class="page-title results-title">
+        <div><h1>Layout results</h1><p>Review ranked candidates and export the placements.</p></div>
+        <button id="new-run" class="secondary">New generation</button>
+      </div>
+      <p id="results-status" class="status" role="status"></p>
+      <div id="results-content" hidden>
+        <div class="panel run-bar">
+          <label for="run-select">Saved run<select id="run-select"></select></label>
+          <div id="run-metrics" class="run-metrics"></div>
+        </div>
+        <div class="results-layout">
+          <div class="panel result-preview">
+            <div class="result-heading"><h2 id="layout-title">Layout preview</h2><a id="layout-download" class="text-link" download>PNG</a></div>
+            <div id="empty-layout" hidden>No candidate passed validation for this run.</div>
+            <img id="layout-image" alt="" hidden>
+          </div>
+          <aside class="panel candidates">
+            <h2>Ranked layouts</h2>
+            <div id="candidate-list"></div>
+            <div class="downloads">
+              <a id="coordinate-download" class="secondary" download>Best layout coordinates</a>
+              <a id="summary-download" class="secondary" download>Run summary</a>
+              <a id="scene-download" class="secondary" download>Input scene YAML</a>
+            </div>
+          </aside>
+        </div>
+      </div>
+    </section>
+  </main>
+</body>
+</html>
